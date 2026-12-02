@@ -275,7 +275,7 @@
 ### ⚠️ 其他变更
 
 - 版本号升级到 **1.1.0**。
-- 更新源固定为 `shuishuipingan/trae2api-hub` 的 GitHub Release。
+- 更新源固定为 `wenbsu/trae2api-hub` 的 GitHub Release。
 
 # Changelog
 
@@ -321,3 +321,10 @@
 - 国际版 Agent 桥保留为可选排障 fallback，默认关闭。
 - 免费额度、模型可用性与升级策略以 Trae 官方实时返回为准。
 - 使用本项目即表示你理解并遵守 Trae 官方服务条款及所在地法律。
+## [1.7.4] - 2026-12-02
+
+- 修复每日签到误判：claim 返回 code 0 即视为签到成功，不再被 status 的 checked_in=false 否定（参考 buddy-switch 的 Trae 签到口径）。
+- 签到与福利中心任务状态语义修正：无奖励的维护任务完成显示「已完成」，不再显示「待领奖」；失败任务显示「未完成」并带原因。
+- 账号行用量按 uidHash 关联，修复账号列请求/Token 长期为空；SSE 信封 4023 不再污染账号错误状态。
+
+## [1.7.2] - 2026-11-23

@@ -86,7 +86,7 @@ except Exception:                           # ImportError / 语法错误都回�
 
 TRAE_CLIENT_SOURCE = "trae_client" if _trae_client is not None else "embedded"
 
-VERSION = "1.7.2"
+VERSION = "1.7.4"
 
 SOLO_MODEL_ALIASES = {
     "Seed-Code": "Doubao-Seed-Code",
@@ -4269,7 +4269,7 @@ def requested_effort(payload):
 # ---------------------------------------------------------------------------
 # 项目新版本检测（对比 GitHub 最新 release；结果缓存 6 小时）
 # ---------------------------------------------------------------------------
-UPDATE_CHECK_URL = ("https://api.github.com/repos/shuishuipingan/"
+UPDATE_CHECK_URL = ("https://api.github.com/repos/wenbsu/"
                     "trae2api-hub/releases/latest")
 UPDATE_CHECK_TTL = 300
 _update_cache = {"at": 0.0, "data": None}
@@ -4332,7 +4332,7 @@ def check_for_update(force=False):
 # 一键更新：下载 GitHub release tarball -> staging -> 备份 -> 退出并重启
 # ---------------------------------------------------------------------------
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
-UPDATE_REPO = "shuishuipingan/trae2api-hub"
+UPDATE_REPO = "wenbsu/trae2api-hub"
 UPDATE_LOCK = threading.Lock()
 _UPDATE_SKIP = {"accounts", "usage", ".git", "update-backups", "__pycache__",
                 ".pytest_cache", "_update_staging", "update-staging"}
