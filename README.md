@@ -110,7 +110,7 @@ chmod +x start-trae2api-hub.sh
 ### 方式二：Docker Compose
 
 `§bash
-git clone https://github.com/shuishuipingan/trae2api-hub.git
+git clone https://github.com/wenbsu/trae2api-hub.git
 cd trae2api-hub
 docker compose up -d --build
 docker compose logs -f
@@ -127,18 +127,18 @@ docker compose logs trae2api-hub | grep -i "api key"
 ### 方式三：GHCR 预构建镜像
 
 `§bash
-docker pull ghcr.io/shuishuipingan/trae2api-hub:latest
+docker pull ghcr.io/wenbsu/trae2api-hub:latest
 
 docker run -d --name trae2api-hub --restart unless-stopped \
   -p 8791:8791 \
   -v $(pwd)/accounts:/app/accounts \
   -v $(pwd)/usage:/app/usage \
   -e TZ=Asia/Shanghai \
-  ghcr.io/shuishuipingan/trae2api-hub:latest
+  ghcr.io/wenbsu/trae2api-hub:latest
 `§
 
-- 包页面：[GHCR Packages](https://github.com/shuishuipingan/trae2api-hub/pkgs/container/trae2api-hub)
-- 版本记录：[Releases](https://github.com/shuishuipingan/trae2api-hub/releases)
+- 包页面：[GHCR Packages](https://github.com/wenbsu/trae2api-hub/pkgs/container/trae2api-hub)
+- 版本记录：[Releases](https://github.com/wenbsu/trae2api-hub/releases)
 
 ---
 

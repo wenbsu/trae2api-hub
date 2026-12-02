@@ -1693,6 +1693,13 @@ class Account(object):
         token_info = redact_token(self.token)
         refresh_info = redact_token(self.refresh_token)
         profile = self.account or {}
+        checkin = (self.extra or {}).get("checkin") or {}
+        checkin_at = str(checkin.get("at") or "")
+        try:
+            checked_in_today = (bool(checkin.get("checked_in"))
+                                and checkin_at[:10] == time.strftime("%Y-%m-%d", time.localtime(now)))
+        except Exception:
+            checked_in_today = False
         return {
             # uid 只露后 4 位；uidHash 供接口定位，不可逆
             "uid": mask_uid(self.uid),
@@ -1739,6 +1746,8 @@ class Account(object):
             "source": self.source,
             "addedAt": self.added_at,
             "updatedAt": self.updated_at,
+            "lastCheckinDate": checkin_at,
+            "checkedInToday": checked_in_today,
             "usage": self.usage,
             "entitlement": self.entitlement,
             "credits": self._credit_view(self),

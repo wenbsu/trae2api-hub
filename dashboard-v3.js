@@ -721,7 +721,8 @@
         }
       }
       if(nameTd && !nameTd.querySelector('.quota-bar')){
-        const u = analytics.find(a=>a.uid===acct.uid || String(a.uid).endsWith(acct.uidTail));
+        const u = analytics.find(a=>a.uid_hash===acct.uidHash
+          || a.uid===acct.uid || String(a.uid).endsWith(acct.uidTail));
         const tokens = num(u&&((u.today&&u.today.total_tokens)||(u.all_time&&u.all_time.total_tokens)));
         const bar=document.createElement('div'); bar.className='quota-bar';
         bar.innerHTML='<i style="width:'+Math.max(2,Math.round(tokens/maxTok*100))+'%"></i>';

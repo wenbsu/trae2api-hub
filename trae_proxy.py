@@ -1874,6 +1874,7 @@ def _usage_by_account_uncached(since=None, until=None):
         log("usage_by_account failed: %s" % exc)
     out = sorted(buckets.values(), key=lambda b: -b["total_tokens"])
     for item in out:
+        item["account_hash"] = trae_accounts.uid_digest(item.get("account") or "")
         item["models"] = sorted(item["models"].items(), key=lambda kv: -kv[1])[:5]
     return out
 
@@ -2546,6 +2547,7 @@ def compute_usage_analytics(range=None, since=None, until=None):
                     if acct_uid not in acct_map:
                         acct_map[acct_uid] = {
                             "uid": acct_uid,
+                            "uid_hash": trae_accounts.uid_digest(acct_uid),
                             "nickname": acct_uid,
                             "realm": r.get("realm", ""),
                             "domain": "",
@@ -2599,6 +2601,7 @@ def compute_usage_analytics(range=None, since=None, until=None):
             else:
                 acct_map[a.uid] = {
                     "uid": a.uid,
+                    "uid_hash": trae_accounts.uid_digest(a.uid),
                     "nickname": account_label(a),
                     "realm": a.realm,
                     "domain": a.domain,
@@ -7598,6 +7601,11 @@ def _handle_envelope_account_cooldown(account, exc, model=None, session_key=None
         return
     detail = getattr(exc, "detail", "") or ""
     if "4008" in detail or "exceeded the quota" in detail.lower():
+        return
+    if "trae 4023" in detail or "model_unknown" in detail:
+        # issue：4023 是「该账号的 model_list 里没有这个模型名」的客户端参数问题，
+        # 不是账号故障。不冷却、不解绑会话、也不写 last_error——否则账号列会
+        # 长期挂着这行错误并显示成故障账号。
         return
     if isinstance(exc, InvalidToolArguments):
         # issue #37：坏参数是模型生成内容的问题，**不是账号不可用**——

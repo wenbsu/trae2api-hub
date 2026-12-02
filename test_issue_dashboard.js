@@ -13,6 +13,8 @@ const assert = require('assert');
 
 const htmlPath = path.join(__dirname, 'dashboard.html');
 const html = fs.readFileSync(htmlPath, 'utf8');
+const v3Path = path.join(__dirname, 'dashboard-v3.js');
+const v3 = fs.readFileSync(v3Path, 'utf8');
 let passed = 0;
 const failures = [];
 
@@ -167,6 +169,20 @@ check('预算说明明确是本机保守估算、不截断历史', () => {
   assert.ok(note.includes('保守'), note);
   assert.ok(note.includes('不截断历史'), note);
   assert.ok(note.includes('不等于'), note);
+});
+
+check('账号行用量按 uidHash 关联，签到徽标读取服务端今日状态', () => {
+  assert.ok(html.includes("USAGE_BY_ACCOUNT[a.uidHash || a.uid]"),
+            'accountRow must resolve usage by uidHash');
+  assert.ok(html.includes("a.account_hash || a.account"),
+            'loadAccounts must index usage rows by account_hash');
+  assert.ok(html.includes("if(a && a.checkedInToday)"),
+            'checkinBadge must read server checkedInToday');
+});
+
+check('v3 看板按 uid_hash 关联账号用量', () => {
+  assert.ok(v3.includes("a.uid_hash===acct.uidHash"),
+            'v3 decorateAccounts must match analytics rows by uid_hash');
 });
 
 const mustContain = [

@@ -100,7 +100,8 @@ class MemoryHandler(P.Handler):
 
 class ProviderRiskTests(unittest.TestCase):
     def setUp(self):
-        stack = self.enterContext(ExitStack())
+        stack = ExitStack()
+        self.addCleanup(stack.close)
         self.directory = stack.enter_context(tempfile.TemporaryDirectory())
         def mock(obj, name, **kwargs):
             return stack.enter_context(patch.object(obj, name, **kwargs))
@@ -128,8 +129,13 @@ class ProviderRiskTests(unittest.TestCase):
         self.first, self.second = account("fixture-first"), account("fixture-second")
         self.pool = FixturePool(self.first, self.second)
         self.pool.affinity.bind("fixture-session", self.first.uid)
-        self.enterContext(patch.object(P, "POOL", self.pool))
-        self.enterContext(patch.object(P, "extract_session_key", return_value="fixture-session"))
+        self._pool_patch = patch.object(P, "POOL", self.pool)
+        self._pool_patch.start()
+        self.addCleanup(self._pool_patch.stop)
+        self._session_patch = patch.object(P, "extract_session_key",
+                                           return_value="fixture-session")
+        self._session_patch.start()
+        self.addCleanup(self._session_patch.stop)
         self.first_before, self.second_before = self.first.to_dict(), self.second.to_dict()
         self.transport.reset_mock()
         self.legacy.reset_mock()
@@ -347,6 +353,16 @@ class ProviderRiskTests(unittest.TestCase):
         self.assertEqual(self.second.to_dict(), self.second_before)
         self.refresh.assert_not_called()
         self.assertEqual(self.pool.affinity.get("fixture-session"), self.first.uid)
+
+    def test_model_unknown_4023_leaves_account_state_and_session_untouched(self):
+        exc = P.UpstreamStatus(400, "trae 4023 model_unknown: We're sorry, the model is unknown.")
+        P._handle_envelope_account_cooldown(self.first, exc, model=MODEL,
+                                            session_key="fixture-session")
+        self.assertEqual(self.first.to_dict(), self.first_before)
+        self.assertEqual(self.second.to_dict(), self.second_before)
+        self.assertEqual(self.pool.affinity.get("fixture-session"), self.first.uid)
+        self.assertFalse(P.should_retry_envelope(exc, False, 0))
+        self.refresh.assert_not_called()
 
     def test_upstream_quota_4008_is_terminal_in_all_response_modes(self):
         for path in PATHS:
