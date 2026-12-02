@@ -28,6 +28,7 @@ if ROOT not in sys.path:
 
 import trae_scheduler
 import trae_tasks
+import trae_client
 
 
 def local_epoch(year, month, day, hour, minute=0, second=0):
@@ -140,8 +141,7 @@ class Issue6TestBase(unittest.TestCase):
     def tearDown(self):
         trae_tasks.set_logger(None)
         self.sys_patch.stop()
-        self.env_patch.stop()
-        shutil.rmtree(self.tmp, ignore_errors=True)
+
 
     def make_pacing(self, kind="checkin", interval=10.0, jitter=5.0,
                     ratio=0.5, sleeps=None):
@@ -646,6 +646,60 @@ class SchedulerJitterTests(Issue6TestBase):
             trae_scheduler.Scheduler.__init__))
         self.assertNotIn("max_inflight", inspect.getsource(
             trae_tasks.task_token_keepalive))
+
+
+class CheckinClaimRegressionTests(unittest.TestCase):
+    """trae_client.claim_checkin 成功判据回归。
+
+    实测上游 claim 返回 {"code": 0, "message": "success"}，但随后的 status
+    可能仍返回 checked_in=false（部分账号恒为 false）。claim 成功必须以
+    code==0 为准，status 的 checked_in 不能否定它。
+    """
+
+    def test_claim_code_zero_is_success_even_when_status_says_false(self):
+        account = {"uid": "fixture", "realm": "cn", "token": "fixture-token"}
+        calls = []
+
+        def fake_request_json(acc, realm=None, path="", body=None, base="core",
+                              timeout=60, method="POST"):
+            calls.append(path)
+            if path == trae_client.PATH_CHECKIN_STATUS:
+                return {"code": 0, "credits": 100, "checked_in": False,
+                        "message": "success"}
+            if path == trae_client.PATH_CHECKIN_CLAIM:
+                return {"code": 0, "message": "success"}
+            raise AssertionError("unexpected path: %s" % path)
+
+        with mock.patch.object(trae_client, "request_json",
+                               side_effect=fake_request_json):
+            result = trae_client.claim_checkin(account, realm="cn")
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["already"])
+        self.assertIn("签到成功", result["message"])
+        self.assertGreaterEqual(result["earned_credit"], 0)
+        self.assertEqual(calls[-1], trae_client.PATH_CHECKIN_STATUS)
+
+    def test_claim_status_failure_does_not_negate_success(self):
+        account = {"uid": "fixture", "realm": "cn", "token": "fixture-token"}
+        status_calls = []
+
+        def fake_request_json(acc, realm=None, path="", body=None, base="core",
+                              timeout=60, method="POST"):
+            if path == trae_client.PATH_CHECKIN_STATUS:
+                status_calls.append(1)
+                if len(status_calls) > 1:
+                    raise RuntimeError("status unavailable")
+                return {"code": 0, "credits": 100, "checked_in": False,
+                        "message": "success"}
+            if path == trae_client.PATH_CHECKIN_CLAIM:
+                return {"code": 0, "message": "success"}
+            raise AssertionError("unexpected path: %s" % path)
+
+        with mock.patch.object(trae_client, "request_json",
+                               side_effect=fake_request_json):
+            result = trae_client.claim_checkin(account, realm="cn")
+        self.assertTrue(result["ok"])
+        self.assertIn("签到成功", result["message"])
 
 
 if __name__ == "__main__":

@@ -6400,16 +6400,22 @@ function renderGrowthTasks(r){
       let stBadge = '<span class="badge">' + esc(t.status) + '</span>';
       if(t.status === 'claimed'){
         stBadge = '<span class="badge off">已领取</span>';
-      } else if(t.status === 'completed' || t.current >= t.target){
+      } else if(t.status === 'completed' && (t.reward_text || t.reward_credit || t.reward_energy)){
         stBadge = '<span class="badge ok">待领奖</span>';
+      } else if(t.status === 'completed'){
+        stBadge = '<span class="badge ok">已完成</span>';
       } else if(t.status === 'accepted' || t.status === 'in_progress'){
         stBadge = '<span class="badge s">进行中</span>';
       } else if(t.status === 'not_accepted'){
         stBadge = '<span class="badge">未接取</span>';
+        if(!t.ok && (t.state === 'error' || t.summary || t.logs)){
+          stBadge = '<span class="badge bad" title="' + esc(t.summary || (t.logs||[]).join('；')) + '">未完成</span>';
+        }
       }
       const prog = t.accounts_by_state ? '多账号'
-                 : ((t.status === 'claimed' || t.status === 'completed') ? '已达成'
-                    : (t.current + ' / ' + t.target));
+                 : (t.status === 'claimed' ? '已领取'
+                    : (t.status === 'completed' ? (t.reward_text || t.reward_credit || t.reward_energy ? '已达成' : '已完成')
+                       : (t.current + ' / ' + t.target)));
       // 券/兑换码类活动（如奶茶免单卡）用 reward_text 展示；积分/能量走原样式
       const rwd = t.reward_text
         ? ('<b style="color:var(--accent2)">' + esc(t.reward_text) + '</b>')

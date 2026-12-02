@@ -1355,7 +1355,10 @@ def claim_checkin(account, realm=None, timeout=30):
        "credits": int, "earned_credit": int, "message": str, "raw": {...}}
 
     幂等：已签到直接返回 already=True，不重复领取；领取后再查一次状态，
-    用 credits 差额计算真实到账，绝不把「接口 200」当成「已到账」。
+    用 credits 差额计算真实到账。成功判据以 claim 的 code==0 为准
+    （实测 status 的 checked_in 在部分账号上恒为 false，用它否定已成功的
+    claim 会把「签到成功」误判成「签到未生效」）；status 查询失败也不否定
+    claim 已成功，差额按 0 处理。
     """
     account = _as_mapping(account)
     realm = normalize_realm(realm or realm_of(account))
@@ -1369,12 +1372,15 @@ def claim_checkin(account, realm=None, timeout=30):
     body = {"req_source": _checkin_req_source(realm)}
     raw = request_json(account, realm, PATH_CHECKIN_CLAIM, body, base="ug",
                        timeout=timeout)
-    after = checkin_status(account, realm, timeout=timeout)
-    before_credits = int(before.get("credits") or 0)
-    after_credits = int(after.get("credits") or 0)
-    earned = max(0, after_credits - before_credits)
-    ok = bool(after.get("checked_in")) and (not isinstance(raw, dict)
-                                            or raw.get("code") in (0, None))
+    raw_ok = isinstance(raw, dict) and raw.get("code") in (0, None)
+    after = {}
+    try:
+        after = checkin_status(account, realm, timeout=timeout)
+    except Exception:
+        after = {}
+    after_credits = int(after.get("credits") or 0) or int(before.get("credits") or 0)
+    earned = max(0, after_credits - int(before.get("credits") or 0))
+    ok = bool(raw_ok)
     return {"ok": ok, "checked_in": bool(after.get("checked_in")),
             "already": False, "credits": after_credits,
             "earned_credit": earned,
