@@ -86,7 +86,7 @@ except Exception:                           # ImportError / 语法错误都回�
 
 TRAE_CLIENT_SOURCE = "trae_client" if _trae_client is not None else "embedded"
 
-VERSION = "1.7.4"
+VERSION = "1.7.6"
 
 SOLO_MODEL_ALIASES = {
     "Seed-Code": "Doubao-Seed-Code",
@@ -4442,6 +4442,11 @@ def requested_effort(payload):
 # ---------------------------------------------------------------------------
 UPDATE_CHECK_URL = ("https://api.github.com/repos/wenbsu/"
                     "trae2api-hub/releases/latest")
+UPDATE_JSDELIVR_URL = ("https://data.jsdelivr.com/v1/packages/gh/"
+                       "wenbsu/trae2api-hub")
+UPDATE_RELEASE_URL = "https://github.com/wenbsu/trae2api-hub/releases"
+UPDATE_TARBALL_URL = ("https://codeload.github.com/wenbsu/trae2api-hub/"
+                      "tar.gz/refs/tags")
 UPDATE_CHECK_TTL = 300
 _update_cache = {"at": 0.0, "data": None}
 
@@ -4462,6 +4467,32 @@ def version_tuple(value):
     return tuple(out[:3])
 
 
+def _jsdelivr_release_info(data):
+    """Convert jsDelivr's GitHub version list to the release-check contract."""
+    rows = data.get("versions") if isinstance(data, dict) else []
+    versions = []
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        value = str(row.get("version") or "").strip()
+        if value:
+            versions.append(value.lstrip("vV"))
+    if not versions:
+        raise RuntimeError("jsDelivr returned no release versions")
+    latest = max(versions, key=version_tuple)
+    tag = "v" + latest
+    return {
+        "ok": True,
+        "latest": tag,
+        "url": "%s/tag/%s" % (UPDATE_RELEASE_URL, tag),
+        "tarball_url": "%s/%s" % (UPDATE_TARBALL_URL, tag),
+        "published_at": "",
+        "name": "",
+        "has_update": version_tuple(tag) > version_tuple(VERSION),
+        "source": "jsdelivr",
+    }
+
+
 def check_for_update(force=False):
     """检查项目是否有新版本（对比当前 VERSION 与 GitHub 最新 release）。
 
@@ -4474,7 +4505,7 @@ def check_for_update(force=False):
         return cached
     info = {"ok": False, "current": VERSION, "latest": "", "has_update": False,
             "url": "", "tarball_url": "", "published_at": "", "name": "",
-            "checked_at": int(now), "error": ""}
+            "checked_at": int(now), "error": "", "source": ""}
     try:
         url = validate_public_http_url(UPDATE_CHECK_URL)
         req = urllib.request.Request(url, headers={
@@ -4492,9 +4523,24 @@ def check_for_update(force=False):
             "published_at": str(data.get("published_at") or ""),
             "name": str(data.get("name") or ""),
             "has_update": bool(tag) and version_tuple(tag) > version_tuple(VERSION),
+            "source": "github",
         })
-    except Exception as exc:
-        info["error"] = str(exc)[:160]
+    except Exception as github_exc:
+        try:
+            url = validate_public_http_url(UPDATE_JSDELIVR_URL)
+            req = urllib.request.Request(url, headers={
+                "Accept": "application/json",
+                "User-Agent": "trae2api-hub-update-check",
+            })
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            fallback = _jsdelivr_release_info(data)
+            fallback["current"] = VERSION
+            fallback["checked_at"] = int(now)
+            info = fallback
+        except Exception as fallback_exc:
+            info["error"] = ("GitHub: %s; jsDelivr: %s"
+                             % (str(github_exc)[:120], str(fallback_exc)[:120]))
     _update_cache.update({"at": now, "data": info})
     return info
 

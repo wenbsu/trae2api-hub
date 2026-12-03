@@ -1,7 +1,7 @@
 # Trae2API-Hub — 国际版、国内版双区多账号网关中枢
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Release-v1.7.4-2496ED?style=flat-square" alt="Version 1.7.4">
+  <img src="https://img.shields.io/badge/Release-v1.7.6-2496ED?style=flat-square" alt="Version 1.7.6">
   <img src="https://img.shields.io/badge/Python-3.11+-blue.svg?style=flat-square" alt="Python">
   <img src="https://img.shields.io/badge/API-OpenAI_Compatible-412991?style=flat-square" alt="OpenAI API">
   <img src="https://img.shields.io/badge/Dual_Realm-CN_%26_Intl-0DBD8B?style=flat-square" alt="Dual Realm">
