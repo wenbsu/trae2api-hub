@@ -3113,6 +3113,7 @@ def qoder_model_entries():
             "context_window": row.get("context_window"),
             "thinking": row.get("thinking"),
             "consumption_rate": row.get("consumption_rate"),
+            "price_factor": row.get("consumption_rate"),
             "protocols": ["chat_completions"],
             "aliases": [QODER_PREFIX + key],
         }
@@ -3509,6 +3510,102 @@ def off_peak_active_now(window_start, window_end, tz=None, now=None):
     return cur >= s or cur < e      # 跨午夜窗口（22:00-08:00）
 
 
+def _number_or_none(value):
+    """价格/倍率字段的安全数值转换；布尔值不算价格。"""
+    if value is None or value == "" or isinstance(value, bool):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _minute_label(minute):
+    try:
+        minute = int(minute)
+    except (TypeError, ValueError):
+        return ""
+    if minute == 1440:
+        return "24:00"
+    return "%02d:%02d" % (minute // 60, minute % 60)
+
+
+def _weekdays_label(days):
+    days = sorted({int(d) for d in (days or []) if str(d).isdigit()})
+    if days == [1, 2, 3, 4, 5, 6, 7]:
+        return "每天"
+    if days == [1, 2, 3, 4, 5]:
+        return "工作日"
+    if days == [6, 7]:
+        return "周末"
+    names = {1: "一", 2: "二", 3: "三", 4: "四", 5: "五",
+             6: "六", 7: "日"}
+    return "周" + "、".join(names.get(d, str(d)) for d in days) if days else ""
+
+
+def _off_peak_windows(raw_windows):
+    out = []
+    for raw in raw_windows or []:
+        if not isinstance(raw, dict):
+            continue
+        start = raw.get("start_minute")
+        end = raw.get("end_minute")
+        try:
+            start = int(start)
+            end = int(end)
+        except (TypeError, ValueError):
+            continue
+        if start < 0 or end < 0 or start > 1440 or end > 1440:
+            continue
+        days = [int(d) for d in (raw.get("weekdays") or [])
+                if str(d).isdigit()]
+        out.append({
+            "weekdays": days,
+            "weekday_label": _weekdays_label(days),
+            "start_minute": start,
+            "end_minute": end,
+            "start": _minute_label(start),
+            "end": _minute_label(end),
+        })
+    return out
+
+
+def off_peak_windows_active_now(windows, tz=None, now=None):
+    """按官方 weekdays + minute 窗口判断当前是否处于低谷。"""
+    windows = windows or []
+    if not windows:
+        return None
+    if now is None:
+        now = time.time()
+    import datetime
+    offset_hours = 8
+    if isinstance(tz, str) and tz.upper().startswith("UTC"):
+        match = re.search(r"UTC([+-]\d{1,2})", tz.upper())
+        if match:
+            offset_hours = int(match.group(1))
+    utc = datetime.datetime.fromtimestamp(now, datetime.timezone.utc)
+    local = utc + datetime.timedelta(hours=offset_hours)
+    cur = local.hour * 60 + local.minute
+    weekday = local.isoweekday()
+    previous = 7 if weekday == 1 else weekday - 1
+    for window in windows:
+        start = int(window.get("start_minute") or 0)
+        end = int(window.get("end_minute") or 0)
+        days = set(window.get("weekdays") or [])
+        if start == end:
+            if not days or weekday in days:
+                return True
+        elif start < end:
+            if (not days or weekday in days) and start <= cur < end:
+                return True
+        else:
+            if cur >= start and (not days or weekday in days):
+                return True
+            if cur < end and (not days or previous in days):
+                return True
+    return False
+
+
 def model_availability(mid, realm=None, meta=None):
     """该模型此刻在本机是否「可发车」：有就绪账号 + 未禁用 + 未在模型冷却。
 
@@ -3803,37 +3900,49 @@ def model_entry(mid, meta, realm=None):
     if (meta.get("reasoning") or {}).get("defaultEffort") \
             and "reasoning_default_effort" not in item:
         item["reasoning_default_effort"] = meta["reasoning"]["defaultEffort"]
-    # ---- 计费：峰谷价（官方 promotion） ----
-    price_now = meta.get("price_factor")
-    promo = meta.get("promotion") if isinstance(meta.get("promotion"), dict) else {}
+    # ---- 计费：消费倍率 / 峰谷价 ----
+    # 官方目录的真实字段是 features.consumption_rate.data.rate（消费倍率）；
+    # 部分模型另有 features.activity_discount.data.{current,off_peak}。
+    # 旧实现只认 price_factor/promotion，导致线上这些字段整列为空。
+    features = meta.get("features") if isinstance(meta.get("features"), dict) else {}
+    activity = features.get("activity_discount") if isinstance(
+        features.get("activity_discount"), dict) else {}
+    activity_data = activity.get("data") if isinstance(
+        activity.get("data"), dict) else {}
+    current_discount = activity_data.get("current") if isinstance(
+        activity_data.get("current"), dict) else {}
+    off_peak_data = activity_data.get("off_peak") if isinstance(
+        activity_data.get("off_peak"), dict) else {}
+
+    price_now = _number_or_none(meta.get("price_factor"))
+    rate_meta = _number_or_none(meta.get("consumption_rate"))
+    if rate_meta is None:
+        rate_meta = _number_or_none(((features.get("consumption_rate") or {})
+                                     .get("data") or {}).get("rate"))
+    current_rate = _number_or_none(current_discount.get("consumption_rate"))
+    if price_now is None:
+        price_now = current_rate if current_rate is not None else rate_meta
     if price_now is not None:
         item["price_factor"] = price_now
+    if rate_meta is not None:
+        item["consumption_rate"] = rate_meta
+
+    promo = meta.get("promotion") if isinstance(meta.get("promotion"), dict) else {}
     peak = None
-    if promo.get("before_promotion_price_factor") is not None:
-        peak = promo.get("before_promotion_price_factor")
-    elif meta.get("original_price_factor") is not None:
-        peak = meta.get("original_price_factor")
-    if peak is not None:
-        item["price_factor_peak"] = peak
-    # 低谷价 = 峰值 × 折扣（官方 promotion 的定义，与快照抓取时刻无关）。
-    # 旧实现直接把"当前 price_factor"当成低谷价：快照若在非低谷时段抓取，
-    # 报出的低谷价就会等于峰价（看板/客户端据此算错费用）。
-    discount = promo.get("discount_factor")
     valley = None
-    try:
-        if peak is not None and discount and 0 < float(discount) <= 1:
-            valley = round(float(peak) * float(discount), 4)
-    except (TypeError, ValueError):
-        valley = None
-    if valley is None and price_now is not None:
-        valley = price_now
-    if valley is not None:
-        item["price_factor_valley"] = valley
-    # 只要官方给了 promotion 就下发峰谷元数据（不限于"此刻正在打折"）：
-    # 高峰期抓取的快照里 promo.active=False，旧实现会整块跳过，客户端于是
-    # 既看不到低谷窗口、也看不到峰价。active 如实透传官方值，"现在是否处于
-    # 低谷"另由 off_peak_active_now（按本地时间复算）给出。
     if promo:
+        peak = _number_or_none(promo.get("before_promotion_price_factor"))
+        if peak is None:
+            peak = _number_or_none(meta.get("original_price_factor"))
+        discount = _number_or_none(promo.get("discount_factor"))
+        if peak is not None and discount is not None and 0 < discount <= 1:
+            valley = round(peak * discount, 4)
+        if valley is None:
+            valley = price_now
+        if peak is not None:
+            item["price_factor_peak"] = peak
+        if valley is not None:
+            item["price_factor_valley"] = valley
         badge = promo.get("badge") or {}
         desc_p = promo.get("description") or {}
         link = promo.get("link_url") or {}
@@ -3852,13 +3961,56 @@ def model_entry(mid, meta, realm=None):
         item["off_peak_window"] = "%s-%s" % (promo.get("window_start"),
                                              promo.get("window_end"))
         item["promotion"] = promo
-        # 当前是否正处于低谷时段（供看板做视觉高亮；前端亦会按本地时间复算）
         active = off_peak_active_now(promo.get("window_start"),
                                      promo.get("window_end"),
                                      tz=promo.get("timezone"))
         item["off_peak_active_now"] = bool(active)
-    if meta.get("original_price_factor") is not None:
-        item["original_price_factor"] = meta.get("original_price_factor")
+    elif off_peak_data:
+        peak = (_number_or_none(off_peak_data.get("before_consumption_rate"))
+                or _number_or_none(current_discount.get("before_consumption_rate")))
+        valley = _number_or_none(off_peak_data.get("after_consumption_rate"))
+        if valley is None:
+            valley = _number_or_none(current_discount.get("consumption_rate"))
+        windows = _off_peak_windows(off_peak_data.get("time_windows"))
+        timezone = off_peak_data.get("time_zone") or "Asia/Shanghai"
+        active = off_peak_windows_active_now(windows, tz=timezone)
+        if peak is not None:
+            item["price_factor_peak"] = peak
+        if valley is not None:
+            item["price_factor_valley"] = valley
+        if windows:
+            window_text = "、".join(
+                ("%s " % (w.get("weekday_label") or "")) + w.get("start", "") +
+                "-" + w.get("end", "") for w in windows)
+            item["off_peak_window"] = window_text
+        discount_factor = None
+        if peak is not None and valley is not None and peak > 0:
+            discount_factor = round(valley / peak, 4)
+        item["off_peak"] = {
+            "active": bool(active),
+            "window_start": windows[0].get("start") if windows else None,
+            "window_end": windows[0].get("end") if windows else None,
+            "windows": windows,
+            "timezone": timezone,
+            "discount_factor": discount_factor,
+            "badge": "错峰优惠",
+            "description": "官方错峰时段按低谷倍率计费",
+            "source": "activity_discount",
+        }
+        item["off_peak_active_now"] = bool(active)
+
+    original = _number_or_none(current_discount.get("before_consumption_rate"))
+    if original is None:
+        original = _number_or_none(meta.get("original_price_factor"))
+    if original is not None:
+        item["original_price_factor"] = original
+    if not promo and current_discount:
+        item["activity_discount"] = {
+            "type": current_discount.get("discount_type") or "discount",
+            "before": original,
+            "current": price_now,
+            "discount": current_discount.get("discount"),
+        }
     if meta.get("is_free") is not None:
         item["is_free"] = bool(meta.get("is_free"))
     if meta.get("is_new"):

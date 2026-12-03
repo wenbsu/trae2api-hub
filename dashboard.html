@@ -6010,27 +6010,43 @@ function renderAvailableModels(){
   tb.innerHTML = MODELS_DATA.map(m => {
     // 1. 峰谷价 / 消费倍率（官方 promotion + price_factor）
     const pf2 = v => Number(v).toFixed(2) + 'x';
-    const promo = (m.off_peak && m.off_peak.active) ? m.off_peak : null;
+    const promo = m.off_peak || null;
     const peak = (m.price_factor_peak != null) ? Number(m.price_factor_peak) : null;
     const valley = (m.price_factor_valley != null) ? Number(m.price_factor_valley)
                  : ((m.price_factor != null) ? Number(m.price_factor) : null);
     const orig = (m.original_price_factor != null) ? Number(m.original_price_factor) : null;
     // 当前是否正处于低谷时段：优先后端字段，再按浏览器本地时间即时复算
     // （窗口跨午夜，如 22:00-08:00；看板刷新间隔内也会随时间自动切换）
+    const toMin = s => { const p = String(s || '').split(':'); return (parseInt(p[0],10)||0)*60 + (parseInt(p[1],10)||0); };
+    const windows = (promo && promo.windows && promo.windows.length)
+      ? promo.windows
+      : ((promo && promo.window_start && promo.window_end)
+          ? [{ start: promo.window_start, end: promo.window_end }] : []);
+    const windowText = (promo && (promo.window_label || m.off_peak_window))
+      || windows.map(w => ((w.weekday_label ? w.weekday_label + ' ' : '')
+          + (w.start || '') + '-' + (w.end || ''))).join('、');
     let activeNow = !!m.off_peak_active_now;
-    if(promo && promo.window_start && promo.window_end){
-      const toMin = s => { const p = String(s).split(':'); return (parseInt(p[0],10)||0)*60 + (parseInt(p[1],10)||0); };
+    if(promo && windows.length){
       const nowD = new Date();
       const cur = nowD.getHours() * 60 + nowD.getMinutes();
-      const ws = toMin(promo.window_start), we = toMin(promo.window_end);
-      activeNow = (ws === we) ? true : (ws > we ? (cur >= ws || cur < we) : (cur >= ws && cur < we));
+      const weekday = nowD.getDay() || 7;
+      const previous = weekday === 1 ? 7 : weekday - 1;
+      activeNow = windows.some(w => {
+        const ws = toMin(w.start), we = toMin(w.end);
+        const days = Array.isArray(w.weekdays) ? w.weekdays.map(Number) : [];
+        const allowed = !days.length || days.indexOf(weekday) >= 0;
+        const prevAllowed = !days.length || days.indexOf(previous) >= 0;
+        if(ws === we) return allowed;
+        if(ws < we) return allowed && cur >= ws && cur < we;
+        return (cur >= ws && allowed) || (cur < we && prevAllowed);
+      });
     }
     let credBadge = '-';
     // 判定顺序：官方 promotion（峰谷/低谷高亮）优先 —— is_free 是"含免费权益"
     // 而非 0 价（如 Qwen3.8-Max is_free=true 但价 0.2），绝不能先按免费渲染，
     // 否则会吞掉低谷高亮。0 价只由 valley===0 判定。
     if(promo && valley != null){
-      const winTxt = '谷时段 ' + esc(promo.window_start || '') + '-' + esc(promo.window_end || '') + ' · ' + esc(promo.badge || '');
+      const winTxt = '谷时段 ' + esc(windowText || '') + ' · ' + esc(promo.badge || '');
       const hasDiff = (peak != null && peak !== valley);
       if(activeNow){
         // 低谷时段生效中：整块亮绿高亮 + 呼吸感边框，一眼可辨
@@ -6053,11 +6069,14 @@ function renderAvailableModels(){
               + ' → <b style="color:#26bb82">谷 ' + pf2(valley) + '</b></span>'
             : '<span class="badge s" style="font-weight:600">' + pf2(valley) + '</span>')
           + '<div style="font-size:10px;color:var(--dim);margin-top:2px" title="' + esc(promo.description || '') + '">'
-          + '低谷自 ' + esc(promo.window_start || '') + ' 起 · ' + esc(promo.badge || '') + '</div>';
+          + '低谷时段 ' + esc(windowText || '') + ' · ' + esc(promo.badge || '') + '</div>';
       }
     } else if(valley === 0){
       const was = (orig != null && orig > 0) ? (' <span style="font-size:10px;color:var(--dim);text-decoration:line-through">原 ' + pf2(orig) + '</span>') : '';
       credBadge = '<span class="badge ok" style="background:rgba(38,187,130,.15);color:#26bb82">限时免费 0.00x</span>' + was;
+    } else if(orig != null && valley != null && orig > valley){
+      credBadge = '<span class="badge s" style="font-weight:600">原 ' + pf2(orig)
+        + ' → <b style="color:#26bb82">' + pf2(valley) + '</b></span>';
     } else if(peak != null && valley != null && peak !== valley){
       credBadge = '<span class="badge s">峰 ' + pf2(peak) + ' → 谷 ' + pf2(valley) + '</span>';
     } else if(valley !== null && valley >= 0){

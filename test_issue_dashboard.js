@@ -185,6 +185,14 @@ check('v3 看板按 uid_hash 关联账号用量', () => {
             'v3 decorateAccounts must match analytics rows by uid_hash');
 });
 
+check('模型列表展示消费倍率与峰谷时段', () => {
+  assert.ok(html.includes('const promo = m.off_peak || null'),
+            'off_peak must render even when not currently active');
+  assert.ok(html.includes('promo.windows'), 'off_peak windows must be read');
+  assert.ok(html.includes('orig > valley'),
+            'discounted consumption rate must show original -> current');
+});
+
 check('福利任务与维护任务状态语义分开', () => {
   assert.ok(html.includes("t.status === 'completed' && (t.reward_text || t.reward_credit || t.reward_energy)"),
             'claim badge must require a reward');
