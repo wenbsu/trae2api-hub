@@ -1668,11 +1668,30 @@ def account_fetch_credits(account):
                         if not isinstance(extra, dict):
                             extra = {}
                             account.extra = extra
+                        previous = extra.get("checkin")
+                        previous = dict(previous) if isinstance(previous, dict) else {}
+                        now_text = time.strftime("%Y-%m-%d %H:%M:%S")
+                        today = now_text[:10]
+                        previous_at = str(previous.get("at") or "")
+                        previous_today = previous_at[:10] == today
+                        previous_checked = bool(previous.get("checked_in"))
+                        status_checked = bool(st.get("checked_in"))
+                        # checkin_status is unreliable on some CN accounts: it can
+                        # report false after claim succeeded. Never let a refresh
+                        # erase a same-day successful check-in or its audit data.
+                        checked_in = status_checked or (previous_today and previous_checked)
+                        if checked_in and previous_today and previous_checked:
+                            checkin_at = previous_at
+                        elif checked_in:
+                            checkin_at = now_text
+                        else:
+                            checkin_at = previous_at if previous_today else now_text
                         extra["checkin"] = {
-                            "at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                            "checked_in": bool(st.get("checked_in")),
+                            "at": checkin_at,
+                            "checked_in": checked_in,
                             "credits": int(st.get("credits") or 0),
-                            "earned_credit": 0,
+                            "earned_credit": (int(previous.get("earned_credit") or 0)
+                                              if previous_today else 0),
                         }
                 except Exception as exc:
                     errors.append("checkin_status: %s" % str(exc)[:160])

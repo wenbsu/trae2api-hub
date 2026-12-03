@@ -78,6 +78,7 @@ class FakeAccount(object):
         self.usage = None
         self.entitlement = None
         self.usage_updated_at = 0
+        self.saved = 0
 
     def refresh(self, force=False):
         self.expires_at = time.time() + 7 * 86400
@@ -91,6 +92,10 @@ class FakeAccount(object):
         self.usage_updated_at = int(time.time())
         return {"ok": True}
 
+    def save(self):
+        self.saved += 1
+        return True
+
 
 class FakeClient(object):
     def __init__(self, result=None, exception_on=None, exception=None):
@@ -101,6 +106,10 @@ class FakeClient(object):
         }
         self.exception_on = exception_on
         self.exception = exception or RuntimeError("upstream boom")
+        self.checkin_status_result = {
+            "code": 0, "credits": 100, "checked_in": True,
+            "message": "success",
+        }
 
     def claim_checkin(self, account, realm=None):
         self.calls.append(account.uid)
@@ -113,6 +122,9 @@ class FakeClient(object):
 
     def fetch_entitlement(self, account, realm=None):
         return {"plan": "Pro", "remain": 10, "total": 100}
+
+    def checkin_status(self, account, realm=None):
+        return dict(self.checkin_status_result)
 
 
 class FakePool(object):
@@ -700,6 +712,61 @@ class CheckinClaimRegressionTests(unittest.TestCase):
             result = trae_client.claim_checkin(account, realm="cn")
         self.assertTrue(result["ok"])
         self.assertIn("签到成功", result["message"])
+
+
+class CheckinCreditsRefreshRegressionTests(unittest.TestCase):
+    """权益刷新不能用不稳定的 checkin_status 抹掉当天成功签到。"""
+
+    def test_refresh_keeps_same_day_success_when_status_says_false(self):
+        import trae_proxy
+
+        account = FakeAccount("fixture-cn")
+        checkin_at = time.strftime("%Y-%m-%d 08:25:30")
+        account.extra = {"checkin": {
+            "at": checkin_at,
+            "checked_in": True,
+            "credits": 100,
+            "earned_credit": 100,
+        }}
+        client = FakeClient()
+        client.checkin_status_result = {
+            "code": 0, "credits": 100, "checked_in": False,
+            "message": "success",
+        }
+
+        with mock.patch.object(trae_proxy, "_trae_client", client):
+            result = trae_proxy.account_fetch_credits(account)
+
+        self.assertTrue(result["ok"])
+        self.assertTrue(account.extra["checkin"]["checked_in"])
+        self.assertEqual(account.extra["checkin"]["at"], checkin_at)
+        self.assertEqual(account.extra["checkin"]["earned_credit"], 100)
+        self.assertEqual(account.saved, 1)
+
+    def test_refresh_does_not_preserve_yesterday_success(self):
+        import trae_proxy
+
+        account = FakeAccount("fixture-cn")
+        yesterday = time.strftime("%Y-%m-%d 08:25:30",
+                                  time.localtime(time.time() - 86400))
+        account.extra = {"checkin": {
+            "at": yesterday,
+            "checked_in": True,
+            "credits": 100,
+            "earned_credit": 100,
+        }}
+        client = FakeClient()
+        client.checkin_status_result = {
+            "code": 0, "credits": 100, "checked_in": False,
+            "message": "success",
+        }
+
+        with mock.patch.object(trae_proxy, "_trae_client", client):
+            trae_proxy.account_fetch_credits(account)
+
+        self.assertFalse(account.extra["checkin"]["checked_in"])
+        self.assertEqual(account.extra["checkin"]["earned_credit"], 0)
+        self.assertNotEqual(account.extra["checkin"]["at"], yesterday)
 
 
 if __name__ == "__main__":
