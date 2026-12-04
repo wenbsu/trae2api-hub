@@ -709,7 +709,6 @@
     "刷新凭证": "Refresh credentials",
     "测试组": "Test group",
     "组签到": "Check in group",
-    "编辑组": "Edit group",
     "点击排序：升序 → 降序 → 恢复默认": "Click to sort: ascending → descending → default",
     "点击按账号名/UID 自然序排序（Z Z2 排在 Z Z10 前）：升序 → 降序 → 默认": "Natural account name / UID order (Z Z2 before Z Z10): ascending → descending → default",
     "按可用程度排序：可用 → 异常 → 冷却 → 停用 → 过期": "Sort by readiness: available → error → cooling → disabled → expired",

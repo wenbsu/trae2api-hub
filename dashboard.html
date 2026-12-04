@@ -4751,13 +4751,6 @@ function adminSyncGroups(){
   const dl=document.getElementById('adminGroupNames');
   if(dl) dl.innerHTML=adminGroups().filter(Boolean).map(g=>'<option value="'+esc(g)+'"></option>').join('');
 }
-async function adminEditGroup(uid, btn){
-  const a=(window.ACCOUNTS||[]).find(a=>String(a.uid)===String(uid)); if(!a)return;
-  const group=prompt('账号分组（留空移至未分组）：',a.group||'');if(group===null)return;
-  btn.disabled=true;
-  try{await postJSON('/admin/accounts/group',{uids:[uid],group:group.trim()});await loadAccounts();toast('账号分组已更新','ok');}
-  catch(e){toast('分组保存失败：'+e.message,'bad');}finally{btn.disabled=false;}
-}
 async function adminGroupAction(action,btn){
   const sel=document.getElementById('acctGroupFilter'), status=document.getElementById('adminGroupStatus');
   if(!sel || sel.value==='*'){toast('先选择一个具体分组（可选未分组）','warn');return;}
@@ -7475,7 +7468,7 @@ function accountRow(a){
     + '<div class="mono" style="color:var(--dim);font-size:11px">' + esc(a.uid.slice(0,8)) + ' · ' + esc(a.source) + ' · 到期 ' + esc(a.expiresIn || '?') + '</div>'
     + (a.machineId ? ('<div class="mono" style="color:var(--dim);font-size:10px;margin-top:2px" title="由账号UID稳定派生的专属设备码，防多号关联风控">设备码: ' + esc(a.machineId.slice(0,14)) + '...</div>') : '')
     + (a.note ? ('<div class="hint" style="margin:3px 0 0" title="备注（issue #69）"><span style="color:var(--accent)">备注</span> ' + esc(a.note) + '</div>') : '')
-    + '<div class="admin-row-group">组：' + esc(a.group || '未分组') + ' <button class="sec mini" data-uid="' + uidAttr + '" onclick="adminEditGroup(this.dataset.uid,this)">编辑组</button></div>'
+    + '<div class="admin-row-group">组：' + esc(a.group || '未分组') + '</div>'
     + err + '</td>'
     + '<td style="text-align:center">' + state + _ckOff + '</td>'
     + '<td style="text-align:center;white-space:nowrap">' + accountGuardBadge(a) + '</td>'
