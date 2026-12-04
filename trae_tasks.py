@@ -1487,7 +1487,7 @@ def task_daily_checkin(pool=None, accounts=None, trigger="manual",
                                res.get("credits") or 0))
         else:
             failed += 1
-            logs.append("! [%s] 签到失败：%s"
+            logs.append("! [%s] 签到未生效：%s"
                         % (name, res.get("message") or "未知原因"))
         snapshot[uid] = dict(res)
         try:
