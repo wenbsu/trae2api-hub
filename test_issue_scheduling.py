@@ -263,6 +263,25 @@ class DailyCheckinPacingTests(Issue6TestBase):
         self.assertFalse(record["ok"])
         self.assertNotEqual(result["stats"]["failed"], 0)
 
+    def test_claim_success_with_delayed_status_is_not_marked_failed(self):
+        # 线上 2026-12-04：claim 返回 code=0 success，但紧随的 status 仍可能
+        # checked_in=false（上游状态延迟/部分账号恒 false）。此前旧任务层
+        # 把这类真实成功误标成“签到未生效”，签到轮次被记成失败。
+        accounts = [FakeAccount("cn-delayed")]
+        client = FakeClient(result={
+            "ok": True, "already": False, "checked_in": False,
+            "credits": 100, "earned_credit": 0, "message": "签到成功（积分 100）",
+        })
+        with mock.patch.object(trae_tasks, "_client_module", lambda: client):
+            result = trae_tasks.task_daily_checkin(
+                accounts=accounts, trigger="test")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["stats"]["checked"], 1)
+        self.assertEqual(result["stats"]["failed"], 0)
+        self.assertTrue(any("签到成功" in line for line in result["logs"]))
+        self.assertFalse(any("签到失败" in line for line in result["logs"]))
+        self.assertFalse(any("签到未生效" in line for line in result["logs"]))
+
     def test_missing_client_is_failure(self):
         with mock.patch.object(trae_tasks, "_client_module", lambda: None):
             result = trae_tasks.task_daily_checkin(
