@@ -491,7 +491,7 @@ def test_secrets():
         data = {"uid": raw_uid, "realm": "cn", "accessToken": tok, "token": tok,
                 "access_token": tok, "refreshToken": ref,
                 "expiresAt": now + 3600, "expiredAt": now + 3600,
-                "domain": "https://api.trae.com.cn"}
+                "domain": "https://api.trae.com.cn", "account": {"username": "完整用户名"}}
         try:
             acc = acc_cls(data)
         except Exception as exc:                   # noqa: BLE001
@@ -506,6 +506,10 @@ def test_secrets():
                 except TypeError:
                     pub = pub_fn(now)
                 dumped = json.dumps(pub, ensure_ascii=False, default=str)
+                check("Account.public() 给出完整展示名",
+                      pub.get("nickname") == "完整用户名" and
+                      pub.get("account", {}).get("username") == "完整用户名",
+                      pub.get("nickname"))
                 check("Account.public() 不含 access token", tok not in dumped,
                       dumped[:100])
                 check("Account.public() 不含 refresh token", ref not in dumped)

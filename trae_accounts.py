@@ -1126,7 +1126,7 @@ class Account(object):
     # -- 网关兼容视图 ----------------------------------------------------
     @property
     def nickname(self):
-        """展示名（只读）：account.username > account.email > uid…后4位。"""
+        """展示名（只读，完整返回）：account.username > account.email > uid…后4位。"""
         profile = self.account or {}
         for key in ("username", "name", "displayName"):
             value = str(profile.get(key) or "").strip()
@@ -1726,7 +1726,7 @@ class Account(object):
                                  if self.refresh_expired_at else None),
             "userRegion": dict(self.user_region),
             "account": {
-                "username": mask_name(profile.get("username")),
+                "username": str(profile.get("username") or ""),
                 "email": mask_email(profile.get("email")),
                 "avatar_url": str(profile.get("avatar_url") or ""),
                 "scope": profile.get("scope"),
@@ -1748,6 +1748,7 @@ class Account(object):
             "updatedAt": self.updated_at,
             "lastCheckinDate": checkin_at,
             "checkedInToday": checked_in_today,
+            "nickname": self.nickname,
             "usage": self.usage,
             "entitlement": self.entitlement,
             "credits": self._credit_view(self),
