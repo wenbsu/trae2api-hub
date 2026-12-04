@@ -510,6 +510,9 @@ def test_secrets():
                       pub.get("nickname") == "完整用户名" and
                       pub.get("account", {}).get("username") == "完整用户名",
                       pub.get("nickname"))
+                check("Account.public() 返回 group 字段",
+                      pub.get("group") == "",
+                      pub.get("group"))
                 check("Account.public() 不含 access token", tok not in dumped,
                       dumped[:100])
                 check("Account.public() 不含 refresh token", ref not in dumped)
@@ -524,6 +527,13 @@ def test_secrets():
                 if callable(to_dict):
                     check("落盘结构保留凭证（刷新 / 回写需要）",
                           tok in json.dumps(to_dict(), ensure_ascii=False, default=str))
+                    if hasattr(acc, "group"):
+                        acc.group = "测试组"
+                        dumped_group = json.dumps(to_dict(), ensure_ascii=False, default=str)
+                        check("落盘结构保留账号分组", '"group": "测试组"' in dumped_group,
+                              dumped_group[:200])
+                    else:
+                        skip("落盘结构保留账号分组", "Account.group 未交付")
                 else:
                     skip("落盘结构保留凭证（刷新 / 回写需要）", "to_dict 未交付")
 

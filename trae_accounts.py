@@ -986,6 +986,7 @@ class Account(object):
             self.weight = 1.0
 
         self.source = str(data.get("source") or "desktop")
+        self.group = str(data.get("group") or "")
         self.added_at = normalize_epoch(data.get("added_at") or data.get("addedAt")) \
             or int(_now())
         self.updated_at = normalize_epoch(data.get("updated_at")) or self.added_at
@@ -1037,6 +1038,7 @@ class Account(object):
             "proxy": self.proxy_own,
             "last_error": self.last_error,
             "source": self.source,
+            "group": self.group,
             "added_at": self.added_at,
             "updated_at": self.updated_at,
             "last_ok_at": self.last_ok_at,
@@ -1744,6 +1746,7 @@ class Account(object):
             "fails": int(self.fails),
             "inflight": int(self.inflight),
             "source": self.source,
+            "group": self.group,
             "addedAt": self.added_at,
             "updatedAt": self.updated_at,
             "lastCheckinDate": checkin_at,
