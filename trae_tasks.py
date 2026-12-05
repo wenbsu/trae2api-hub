@@ -60,6 +60,26 @@ DEFAULT_MANUAL_CHECKIN_INTERVAL_SECONDS = 1.5
 DEFAULT_MANUAL_CHECKIN_JITTER_SECONDS = 0.0
 # 上游签到活动有全局参与人数限制，遇到明确的繁忙响应时短暂退避重试。
 CHECKIN_BUSY_RETRY_DELAYS = (60.0, 120.0)
+CHECKIN_BUSY_MARKERS = ("当前参与用户太多", "too many users",
+                        "too many participants")
+CHECKIN_RISK_CODES = {"9074"}
+
+
+def _checkin_busy_retryable(res):
+    """只重试真正的容量繁忙；上游风控码 9074 必须立即失败。"""
+    if not isinstance(res, dict) or res.get("ok"):
+        return False
+    if res.get("error_kind") == "risk":
+        return False
+    raw = res.get("raw") or {}
+    claim = raw.get("claim") if isinstance(raw, dict) else None
+    code = claim.get("code") if isinstance(claim, dict) else None
+    if str(code).strip() in CHECKIN_RISK_CODES:
+        return False
+    message = str(res.get("message") or "").lower()
+    return any(marker in message for marker in CHECKIN_BUSY_MARKERS)
+
+
 DEFAULT_TASK_INTERVAL_SECONDS = 0.2          # 保活/权益刷新的原有节流
 DEFAULT_TASK_JITTER_SECONDS = 0.0
 ENV_CHECKIN_INTERVAL = "TRAE_CHECKIN_INTERVAL_SECONDS"
@@ -1471,9 +1491,7 @@ def task_daily_checkin(pool=None, accounts=None, trigger="manual",
             res = client.claim_checkin(account, realm="cn")
             retry_index = 0
             while (not res.get("ok") and retry_index < len(CHECKIN_BUSY_RETRY_DELAYS)
-                   and any(marker in str(res.get("message") or "").lower()
-                           for marker in ("当前参与用户太多", "too many users",
-                                          "too many participants"))):
+                   and _checkin_busy_retryable(res)):
                 delay = CHECKIN_BUSY_RETRY_DELAYS[retry_index]
                 pacing["sleep"](delay)
                 waits.append(delay)

@@ -475,7 +475,7 @@ ERROR_KIND_HINTS = {
 }
 _AUTH_CODES = {1001, 401, 403}
 _PARAM_CODES = {4001, 400}
-_RISK_CODES = {4015, 4019}
+_RISK_CODES = {4015, 4019, 9074}
 _MODEL_CODES = {4023, 3003}
 _RATE_CODES = {429}
 _NETWORK_CODES = {"network", "timeout", "idle_timeout", "connection", "bad_json",
@@ -511,7 +511,7 @@ def classify_error(exc_or_code):
     约定（与 PROTOCOL 第六节错误码表一致）：
       1001 -> auth（先刷新/换号，不原地重试）
       4001 -> param（改请求）
-      4015/4019 -> risk（冷却 + 换号，不可立即重试）
+      4015/4019/9074 -> risk（冷却 + 换号，不可立即重试）
       4023/3003 -> model（换模型）
       429 -> rate（退避可重试）
       5xx / 网络类 -> network（退避可重试）
@@ -1442,6 +1442,7 @@ def claim_checkin(account, realm=None, timeout=30):
         return {"ok": True, "checked_in": True, "already": True,
                 "credits": int(before.get("credits") or 0),
                 "earned_credit": 0,
+                "error_kind": None, "retryable": False,
                 "message": "今日已签到（积分 %s）" % int(before.get("credits") or 0),
                 "raw": before}
     body = {"req_source": _checkin_req_source(realm)}
@@ -1464,6 +1465,8 @@ def claim_checkin(account, realm=None, timeout=30):
     after_credits = int(after.get("credits") or 0) or int(before.get("credits") or 0)
     earned = max(0, after_credits - int(before.get("credits") or 0))
     ok = bool(raw_ok)
+    error = {"kind": None, "retryable": False} if ok else classify_error(
+        raw if isinstance(raw, dict) else {"message": str(raw or "")})
     claim_message = str((raw or {}).get("message") or "").strip() \
         if isinstance(raw, dict) else ""
     if ok:
@@ -1472,6 +1475,8 @@ def claim_checkin(account, realm=None, timeout=30):
         # A successful status probe often says "success" even when the claim
         # was rejected. Never surface that as the claim failure reason.
         detail = claim_message if claim_message and claim_message.lower() != "success" else ""
+        if error.get("kind") == "risk" and str(raw_code).strip() == "9074":
+            detail = "上游风控限制（9074）"
         if not detail and isinstance(raw, dict) and raw.get("code") is not None:
             detail = "领取接口 code=%s" % str(raw.get("code"))[:40]
         if not detail:
@@ -1480,6 +1485,8 @@ def claim_checkin(account, realm=None, timeout=30):
     return {"ok": ok, "checked_in": bool(after.get("checked_in") or ok),
             "already": False, "credits": after_credits,
             "earned_credit": earned,
+            "error_kind": error.get("kind"),
+            "retryable": bool(error.get("retryable")),
             "message": message,
             "raw": {"claim": raw, "status": after}}
 

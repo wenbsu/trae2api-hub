@@ -236,8 +236,10 @@ class DailyCheckinPacingTests(Issue6TestBase):
             def __init__(self):
                 super().__init__()
                 self.responses = [
-                    {"ok": False, "message": "当前参与用户太多，请稍后再试"},
-                    {"ok": False, "message": "当前参与用户太多，请稍后再试"},
+                    {"ok": False, "message": "当前参与用户太多，请稍后再试",
+                     "error_kind": "unknown", "retryable": False},
+                    {"ok": False, "message": "当前参与用户太多，请稍后再试",
+                     "error_kind": "unknown", "retryable": False},
                     {"ok": True, "checked_in": True, "credits": 100,
                      "earned_credit": 100},
                 ]
@@ -256,6 +258,33 @@ class DailyCheckinPacingTests(Issue6TestBase):
         self.assertEqual(client.calls, ["cn1", "cn1", "cn1"])
         self.assertEqual(sleeps, [60.0, 120.0])
         self.assertEqual(result["stats"]["checked"], 1)
+
+    def test_risk_control_claim_is_not_retried_as_busy(self):
+        account = FakeAccount("cn1")
+        sleeps = []
+
+        class RiskClient(FakeClient):
+            def claim_checkin(self, account, realm=None):
+                self.calls.append(account.uid)
+                return {
+                    "ok": False,
+                    "message": "签到领取失败：当前参与用户太多，请稍后再试",
+                    "error_kind": "risk",
+                    "retryable": False,
+                    "raw": {"claim": {"code": 9074,
+                                      "message": "当前参与用户太多，请稍后再试"}},
+                }
+
+        client = RiskClient()
+        pacing = trae_tasks.make_pacing(
+            "checkin", interval=0, jitter=0, sleep=sleeps.append)
+        with mock.patch.object(trae_tasks, "_client_module", lambda: client):
+            result = trae_tasks.task_daily_checkin(
+                accounts=[account], pacing=pacing, trigger="test")
+        self.assertFalse(result["ok"])
+        self.assertEqual(client.calls, ["cn1"])
+        self.assertEqual(sleeps, [])
+        self.assertEqual(result["stats"]["failed"], 1)
 
     def test_only_cn_accounts_are_paced_and_result_not_faked(self):
         accounts = [FakeAccount("cn1"), FakeAccount("cn2"),
@@ -758,6 +787,27 @@ class CheckinClaimRegressionTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertIn("account restricted", result["message"])
         self.assertNotEqual(result["message"], "success")
+
+    def test_claim_9074_is_non_retryable_risk(self):
+        account = {"uid": "fixture", "realm": "cn", "token": "fixture-token"}
+
+        def fake_request_json(acc, realm=None, path="", body=None,
+                              base="core", timeout=60, method="POST"):
+            if path == trae_client.PATH_CHECKIN_STATUS:
+                return {"code": 0, "credits": 100,
+                        "checked_in": False, "message": "success"}
+            if path == trae_client.PATH_CHECKIN_CLAIM:
+                return {"code": 9074, "message": "当前参与用户太多，请稍后再试"}
+            raise AssertionError("unexpected path: %s" % path)
+
+        with mock.patch.object(trae_client, "request_json",
+                               side_effect=fake_request_json):
+            result = trae_client.claim_checkin(account, realm="cn")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error_kind"], "risk")
+        self.assertFalse(result["retryable"])
+        self.assertIn("9074", result["message"])
+        self.assertIn("风控", result["message"])
 
 
 class OfficialCatalogClientTests(unittest.TestCase):
