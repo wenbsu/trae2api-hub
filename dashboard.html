@@ -5969,13 +5969,14 @@ async function loadModels(){
   renderModelCatalogRealm(realm,hit?'显示缓存，正在刷新…':'正在加载模型…');
   const table=document.getElementById('modelsTable');if(table)table.setAttribute('aria-busy','true');
   try{
-    const r = await getJSON('/v1/models?realm=' + encodeURIComponent(realm));
+    const r = await getJSON('/models/available?realm=' + encodeURIComponent(realm));
     if(request!==MODEL_CATALOG_REQUEST)return;
     MODELS_CACHE[realm] = Array.isArray(r.data) ? r.data : [];
     if(request===MODEL_CATALOG_REQUEST && getModelCatalogRealm()===realm){
       MODELS_DATA = MODELS_CACHE[realm];
       renderAvailableModels();
-      renderModelCatalogRealm(realm,'共 '+MODELS_DATA.length+' 个模型');
+      renderModelCatalogRealm(realm,'共 '+MODELS_DATA.length+' 个模型 · '+
+        (r.catalog_source==='dynamic'?'官方实时目录':'本地快照回退'));
     }
   }catch(e){
     if(request===MODEL_CATALOG_REQUEST && getModelCatalogRealm()===realm){

@@ -13,6 +13,7 @@
     python test_issue_scheduling.py
 """
 import json
+import io
 import os
 import shutil
 import sys
@@ -715,6 +716,7 @@ class CheckinClaimRegressionTests(unittest.TestCase):
                                side_effect=fake_request_json):
             result = trae_client.claim_checkin(account, realm="cn")
         self.assertTrue(result["ok"])
+        self.assertTrue(result["checked_in"])
         self.assertFalse(result["already"])
         self.assertIn("签到成功", result["message"])
         self.assertGreaterEqual(result["earned_credit"], 0)
@@ -756,6 +758,24 @@ class CheckinClaimRegressionTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertIn("account restricted", result["message"])
         self.assertNotEqual(result["message"], "success")
+
+
+class OfficialCatalogClientTests(unittest.TestCase):
+    def test_fetch_remote_models_flattens_official_function_groups(self):
+        payload = {"code": 0, "data": {"list": [
+            {"function": "builder", "models": [{"name": "shared", "label": "Builder"}]},
+            {"function": "chat_v3", "models": [{"name": "shared"},
+                                                    {"name": "chat-only"}]},
+        ]}}
+        opener = types.SimpleNamespace(open=lambda req, timeout: io.BytesIO(
+            json.dumps(payload).encode("utf-8")))
+        with mock.patch.object(trae_client.urllib.request, "build_opener",
+                               return_value=opener):
+            rows = trae_client.fetch_remote_models(
+                {"uid": "fixture", "realm": "cn", "token": "fixture-token"})
+        shared = next(row for row in rows if row["name"] == "shared")
+        self.assertEqual(shared["functions"], ["chat_v3", "builder"])
+        self.assertEqual(len(rows), 2)
 
     def test_claim_status_failure_does_not_negate_success(self):
         account = {"uid": "fixture", "realm": "cn", "token": "fixture-token"}

@@ -52,7 +52,7 @@ import trae_fingerprint
 __all__ = [
     "REALMS", "UpstreamError", "auth_headers", "build_chat_body", "open_chat",
     "iter_events", "collect", "chat_once", "refresh_account", "ensure_token",
-    "is_expired", "fetch_model_list", "fetch_usage", "fetch_entitlement", "checkin_status", "claim_checkin",
+    "is_expired", "fetch_model_list", "fetch_remote_models", "fetch_usage", "fetch_entitlement", "checkin_status", "claim_checkin",
     "import_desktop_accounts", "appdata_dir", "user_home",
     "desktop_storage_candidates", "desktop_storage_paths",
     "temp_token_candidates", "decrypt_icube_blob", "decode_auth_blob",
@@ -120,6 +120,7 @@ REALMS = {
 
 PATH_CHAT = "/api/ide/v1/llm_raw_chat"
 PATH_MODEL_LIST = "/api/ide/v1/model_list"
+PATH_REMOTE_MODELS = "/api/remote/v1/models"
 PATH_SESSION_USAGE = "/api/v1/commercial/get_session_usage"
 PATH_ACTIVITY = "/api/v1/commercial/get_user_activity"
 PATH_EXCHANGE_TOKEN = "/cloudide/api/v3/trae/oauth/ExchangeToken"
@@ -1279,6 +1280,80 @@ def fetch_model_list(account, realm=None, type="chat"):
     return [m for m in models if isinstance(m, dict)]
 
 
+REMOTE_MODEL_FUNCTIONS = ("chat_v3", "builder_v3", "builder")
+
+
+class _NoCatalogRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def fetch_remote_models(account, realm=None, timeout=15):
+    """Fetch Trae's official UI model directory for panel diagnostics only."""
+    account = _as_mapping(account)
+    realm = normalize_realm(realm or realm_of(account))
+    query = urllib.parse.urlencode({"functions": ",".join(REMOTE_MODEL_FUNCTIONS)})
+    cfg = REALMS[realm]
+    origins = (cfg["core"],) + tuple(cfg.get("core_fallbacks") or ())
+    proxy = account.get("proxy") or account.get("egress") or None
+    proxies = {"http": proxy, "https": proxy} if proxy else _proxy_map()
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies),
+                                         _NoCatalogRedirect())
+    headers = auth_headers(account, realm)
+    payload = None
+    last_status = None
+    for origin in origins:
+        req = urllib.request.Request(origin + PATH_REMOTE_MODELS + "?" + query,
+                                     headers=headers, method="GET")
+        try:
+            with opener.open(req, timeout=timeout) as response:
+                raw = response.read(2 * 1024 * 1024 + 1)
+            if len(raw) > 2 * 1024 * 1024:
+                raise UpstreamError("bad_catalog", "official model catalog too large", None)
+            payload = json.loads(_decode(raw))
+            break
+        except urllib.error.HTTPError as exc:
+            last_status = exc.code
+            exc.close()
+            if exc.code not in (404, 405):
+                raise UpstreamError("catalog_http", "official model catalog rejected",
+                                    exc.code) from None
+        except (urllib.error.URLError, socket.timeout, TimeoutError,
+                ConnectionError, OSError, ValueError) as exc:
+            if isinstance(exc, UpstreamError):
+                raise
+            continue
+    if payload is None:
+        raise UpstreamError("catalog_unavailable", "official model catalog unavailable",
+                            last_status)
+    if not isinstance(payload, dict) or payload.get("code") not in (0, None):
+        raise UpstreamError("bad_catalog", "official model catalog rejected", None)
+    data = payload.get("data")
+    groups = data.get("list") if isinstance(data, dict) else None
+    if not isinstance(groups, list):
+        raise UpstreamError("bad_catalog", "official model catalog invalid", None)
+    by_name = {}
+    ordered_groups = {name: [] for name in REMOTE_MODEL_FUNCTIONS}
+    for group in groups:
+        if not isinstance(group, dict) or group.get("function") not in REMOTE_MODEL_FUNCTIONS:
+            continue
+        ordered_groups[group["function"]].append(group.get("models") or ())
+    for function in REMOTE_MODEL_FUNCTIONS:
+        for models in ordered_groups[function]:
+            for model in models:
+                if not isinstance(model, dict):
+                    continue
+                name = str(model.get("name") or "").strip()
+                if not name:
+                    continue
+                row = by_name.setdefault(name, dict(model, name=name, functions=[]))
+                if function not in row["functions"]:
+                    row["functions"].append(function)
+    if not by_name:
+        raise UpstreamError("bad_catalog", "official model catalog empty", None)
+    return list(by_name.values())
+
+
 def fetch_usage(account, realm=None, timeout=45):
     """会话用量（PROTOCOL 第九节）：返回 get_session_usage 原始 JSON。"""
     realm = normalize_realm(realm or realm_of(account))
@@ -1402,7 +1477,7 @@ def claim_checkin(account, realm=None, timeout=30):
         if not detail:
             detail = "领取接口未返回成功响应"
         message = "签到领取失败：%s" % detail
-    return {"ok": ok, "checked_in": bool(after.get("checked_in")),
+    return {"ok": ok, "checked_in": bool(after.get("checked_in") or ok),
             "already": False, "credits": after_credits,
             "earned_credit": earned,
             "message": message,

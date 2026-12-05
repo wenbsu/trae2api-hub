@@ -86,7 +86,7 @@ except Exception:                           # ImportError / 语法错误都回�
 
 TRAE_CLIENT_SOURCE = "trae_client" if _trae_client is not None else "embedded"
 
-VERSION = "1.7.13"
+VERSION = "1.8.1"
 
 
 def _version_from_git_tag(root=None):
@@ -3191,6 +3191,21 @@ def fetch_models(realm=None, refresh=False):
         _models_cache[r] = {"at": time.time(), "data": entries,
                             "source": source}
     return entries
+
+
+def fetch_model_diagnostics(realm, refresh=False):
+    """Account-scoped official live catalog for the authenticated panel only."""
+    r = trae_realm(realm)
+    account = POOL.pick(realm=r) if POOL else None
+    if account is None or _trae_client is None \
+            or not hasattr(_trae_client, "fetch_remote_models"):
+        return fetch_models(r), "snapshot:no-account"
+    def fetcher(requested_realm, selected_account):
+        return _trae_client.fetch_remote_models(selected_account, requested_realm)
+    rows, source = trae_catalog.available_models(
+        r, account=account, fetcher=fetcher, refresh=refresh, with_source=True)
+    return ([(row.get("upstream_key") or row.get("key"), row)
+             for row in rows if row.get("upstream_key") or row.get("key")], source)
 
 
 def discovery_path(realm):
@@ -10495,9 +10510,19 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/v1/models", "/models", "/models/available", "/admin/models"):
             if not self._authorized():
                 return
+            diagnostics = (path in ("/models/available", "/admin/models")
+                           or str((query.get("include_unavailable") or [""])[0]).lower()
+                           in ("1", "true", "yes", "on"))
+            if diagnostics and not self._panel_ok():
+                return self._error(401, "panel password required",
+                                   "invalid_request_error")
             req_realm = self._request_realm() or CURRENT_REALM
             try:
-                entries = fetch_models(realm=req_realm)
+                if diagnostics:
+                    entries, catalog_source = fetch_model_diagnostics(req_realm)
+                else:
+                    entries = fetch_models(realm=req_realm)
+                    catalog_source = trae_catalog.snapshot_source(req_realm)
             except Exception as exc:
                 return self._error(502, str(exc))
             merge = str((query.get("merge_realms") or [""])[0]).lower() in (
@@ -10527,14 +10552,6 @@ class Handler(BaseHTTPRequestHandler):
             qoder_rows = self._qoder_visible_models(req_realm)
             if qoder_rows:
                 data = data + qoder_rows
-            try:
-                try:
-                    catalog_source = trae_catalog.available_source(req_realm)
-                except Exception:
-                    catalog_source = trae_catalog.snapshot_source(req_realm)
-            except Exception as exc:   # 只读探针：失败也不能拖垮模型列表
-                catalog_source = "unknown"
-                log("catalog source probe failed: %s" % exc, level="WARN")
             return self._json(200, {
                 "object": "list", "data": data,
                 "realm": req_realm or CURRENT_REALM,

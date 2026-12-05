@@ -1504,11 +1504,8 @@ def task_daily_checkin(pool=None, accounts=None, trigger="manual",
                         % (name, res.get("message") or "未知原因"))
         snapshot[uid] = dict(res)
         try:
-            account.extra = dict(getattr(account, "extra", {}) or {})
-            account.extra["checkin"] = {
-                "at": _iso(), "checked_in": bool(res.get("checked_in")),
-                "credits": res.get("credits"), "earned_credit": res.get("earned_credit") or 0,
-            }
+            trae_accounts.update_checkin_cache(
+                account, res, res.get("observed_at") or time.time())
         except Exception:
             pass
     ok = failed == 0
@@ -2497,6 +2494,11 @@ def run_checkin(account, gap=1.0, only_daily=False, claim_gap=None):
                        res.get("credits") or 0))
     else:
         logs.append("! [%s] 签到未生效：%s" % (name, res.get("message") or "未知原因"))
+    try:
+        trae_accounts.update_checkin_cache(
+            account, res, res.get("observed_at") or time.time())
+    except Exception:
+        pass
     return {
         "ok": bool(res.get("ok")),
         "logs": logs,

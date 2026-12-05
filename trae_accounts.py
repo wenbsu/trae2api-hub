@@ -143,6 +143,72 @@ def _now():
     return time.time()
 
 
+def _checkin_timestamp(value):
+    """Parse check-in timestamps; legacy naive ISO values use server local time."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        if isinstance(value, (int, float)) or re.fullmatch(r"\d+(?:\.\d+)?", str(value).strip()):
+            number = float(value)
+            return number / 1000.0 if number > 1e11 else number
+        text = str(value).strip()
+        if text.endswith(("Z", "z")):
+            text = text[:-1] + "+00:00"
+        return datetime.datetime.fromisoformat(text).timestamp()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def _checkin_cache(account):
+    value = (getattr(account, "extra", {}) or {}).get("checkin")
+    return value if isinstance(value, dict) else {}
+
+
+def update_checkin_cache(account, result, observed_at, persist=True):
+    """Merge a timestamped status observation without overwriting newer state."""
+    checked = result.get("checked_in")
+    if not isinstance(checked, bool):
+        return
+    with getattr(account, "_lock", None) or contextlib.nullcontext():
+        previous = _checkin_cache(account)
+        previous_at = _checkin_timestamp(previous.get("observed_at", previous.get("at")))
+        now = _now()
+        if previous_at is not None and previous_at > observed_at and previous_at <= now:
+            return
+        last = _checkin_timestamp(previous.get("last_checked_at"))
+        if previous.get("checked_in") is True and previous_at is not None \
+                and previous_at <= now and (last is None or previous_at > last):
+            last = previous_at
+        if checked:
+            last = observed_at
+        elif last is not None and last > now:
+            last = None
+        extra = dict(getattr(account, "extra", {}) or {})
+        extra["checkin"] = {
+            "at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(observed_at)),
+            "observed_at": observed_at, "last_checked_at": last,
+            "checked_in": checked, "credits": result.get("credits"),
+            "earned_credit": result.get("earned_credit") or 0,
+        }
+        account.extra = extra
+        save = getattr(account, "save", None)
+        if persist and callable(save):
+            save()
+
+
+def _checkin_state(account, now):
+    checkin = _checkin_cache(account)
+    observed = _checkin_timestamp(checkin.get("observed_at", checkin.get("at")))
+    checked = checkin.get("checked_in") is True
+    today = (checked and observed is not None and observed <= now
+             and time.localtime(observed)[:3] == time.localtime(now)[:3])
+    last = _checkin_timestamp(checkin.get("last_checked_at"))
+    confirmed = [ts for ts in (last, observed if checked else None)
+                 if ts is not None and ts <= now]
+    day = time.strftime("%Y-%m-%d", time.localtime(max(confirmed))) if confirmed else ""
+    return {"today": bool(today), "date": day}
+
+
 def normalize_epoch(value):
     """把时间戳归一到 epoch 秒（int）；无法解析返回 0。
 
@@ -1691,17 +1757,13 @@ class Account(object):
         return "ok"
 
     def public(self, now=None):
-        now = now or _now()
+        now = _now() if now is None else now
         token_info = redact_token(self.token)
         refresh_info = redact_token(self.refresh_token)
         profile = self.account or {}
-        checkin = (self.extra or {}).get("checkin") or {}
-        checkin_at = str(checkin.get("at") or "")
-        try:
-            checked_in_today = (bool(checkin.get("checked_in"))
-                                and checkin_at[:10] == time.strftime("%Y-%m-%d", time.localtime(now)))
-        except Exception:
-            checked_in_today = False
+        checkin_state = _checkin_state(self, now)
+        checkin = _checkin_cache(self)
+        checkin_at = str(checkin.get("at") or checkin.get("checkin_at") or "")
         return {
             # uid 只露后 4 位；uidHash 供接口定位，不可逆
             "uid": mask_uid(self.uid),
@@ -1749,8 +1811,8 @@ class Account(object):
             "group": self.group,
             "addedAt": self.added_at,
             "updatedAt": self.updated_at,
-            "lastCheckinDate": checkin_at,
-            "checkedInToday": checked_in_today,
+            "checkedInToday": checkin_state["today"],
+            "lastCheckinDate": checkin_state["date"],
             "nickname": self.nickname,
             "usage": self.usage,
             "entitlement": self.entitlement,
