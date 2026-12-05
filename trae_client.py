@@ -1389,12 +1389,23 @@ def claim_checkin(account, realm=None, timeout=30):
     after_credits = int(after.get("credits") or 0) or int(before.get("credits") or 0)
     earned = max(0, after_credits - int(before.get("credits") or 0))
     ok = bool(raw_ok)
+    claim_message = str((raw or {}).get("message") or "").strip() \
+        if isinstance(raw, dict) else ""
+    if ok:
+        message = "签到成功（积分 %s）" % after_credits
+    else:
+        # A successful status probe often says "success" even when the claim
+        # was rejected. Never surface that as the claim failure reason.
+        detail = claim_message if claim_message and claim_message.lower() != "success" else ""
+        if not detail and isinstance(raw, dict) and raw.get("code") is not None:
+            detail = "领取接口 code=%s" % str(raw.get("code"))[:40]
+        if not detail:
+            detail = "领取接口未返回成功响应"
+        message = "签到领取失败：%s" % detail
     return {"ok": ok, "checked_in": bool(after.get("checked_in")),
             "already": False, "credits": after_credits,
             "earned_credit": earned,
-            "message": (("签到成功（积分 %s）" % after_credits) if ok
-                        else (after.get("message") or (raw or {}).get("message")
-                              or "签到未生效")),
+            "message": message,
             "raw": {"claim": raw, "status": after}}
 
 
