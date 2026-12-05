@@ -725,7 +725,7 @@ class CheckinClaimRegressionTests(unittest.TestCase):
                                side_effect=fake_request_json):
             result = trae_client.claim_checkin(account, realm="cn")
         self.assertFalse(result["ok"])
-        self.assertIn("403", result["message"])
+        self.assertIn("account restricted", result["message"])
         self.assertNotEqual(result["message"], "success")
 
     def test_claim_status_failure_does_not_negate_success(self):
