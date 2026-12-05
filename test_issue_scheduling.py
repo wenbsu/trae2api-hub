@@ -227,6 +227,35 @@ class PacingConfigTests(Issue6TestBase):
 
 
 class DailyCheckinPacingTests(Issue6TestBase):
+    def test_busy_upstream_claim_retries_with_backoff(self):
+        account = FakeAccount("cn1")
+        sleeps = []
+
+        class BusyClient(FakeClient):
+            def __init__(self):
+                super().__init__()
+                self.responses = [
+                    {"ok": False, "message": "当前参与用户太多，请稍后再试"},
+                    {"ok": False, "message": "当前参与用户太多，请稍后再试"},
+                    {"ok": True, "checked_in": True, "credits": 100,
+                     "earned_credit": 100},
+                ]
+
+            def claim_checkin(self, account, realm=None):
+                self.calls.append(account.uid)
+                return self.responses.pop(0)
+
+        client = BusyClient()
+        pacing = trae_tasks.make_pacing(
+            "checkin", interval=0, jitter=0, sleep=sleeps.append)
+        with mock.patch.object(trae_tasks, "_client_module", lambda: client):
+            result = trae_tasks.task_daily_checkin(
+                accounts=[account], pacing=pacing, trigger="test")
+        self.assertTrue(result["ok"])
+        self.assertEqual(client.calls, ["cn1", "cn1", "cn1"])
+        self.assertEqual(sleeps, [60.0, 120.0])
+        self.assertEqual(result["stats"]["checked"], 1)
+
     def test_only_cn_accounts_are_paced_and_result_not_faked(self):
         accounts = [FakeAccount("cn1"), FakeAccount("cn2"),
                     FakeAccount("cn3"), FakeAccount("intl", realm="intl")]

@@ -59,6 +59,8 @@ DEFAULT_CHECKIN_JITTER_SECONDS = 75.0
 # 想对手动批量也做 45~120s 错峰时用 interval/jitter 或 TRAE_MANUAL_CHECKIN_*。
 DEFAULT_MANUAL_CHECKIN_INTERVAL_SECONDS = 1.5
 DEFAULT_MANUAL_CHECKIN_JITTER_SECONDS = 0.0
+# 上游签到活动有全局参与人数限制，遇到明确的繁忙响应时短暂退避重试。
+CHECKIN_BUSY_RETRY_DELAYS = (60.0, 120.0)
 DEFAULT_TASK_INTERVAL_SECONDS = 0.2          # 保活/权益刷新的原有节流
 DEFAULT_TASK_JITTER_SECONDS = 0.0
 ENV_CHECKIN_INTERVAL = "TRAE_CHECKIN_INTERVAL_SECONDS"
@@ -1468,6 +1470,18 @@ def task_daily_checkin(pool=None, accounts=None, trigger="manual",
         calls_made += 1
         try:
             res = client.claim_checkin(account, realm="cn")
+            retry_index = 0
+            while (not res.get("ok") and retry_index < len(CHECKIN_BUSY_RETRY_DELAYS)
+                   and any(marker in str(res.get("message") or "").lower()
+                           for marker in ("当前参与用户太多", "too many users",
+                                          "too many participants"))):
+                delay = CHECKIN_BUSY_RETRY_DELAYS[retry_index]
+                pacing["sleep"](delay)
+                waits.append(delay)
+                paced_seconds += delay
+                retry_index += 1
+                logs.append("… 上游签到繁忙，等待 %.0f 秒后重试 [%s]" % (delay, name))
+                res = client.claim_checkin(account, realm="cn")
         except Exception as exc:                       # noqa: BLE001
             failed += 1
             msg = _scrub(str(exc), 200)
