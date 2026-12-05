@@ -90,6 +90,26 @@ TRAE_CLIENT_SOURCE = "trae_client" if _trae_client is not None else "embedded"
 
 VERSION = "1.11.0"
 
+
+def _version_from_git_tag(root=None):
+    """Best-effort: read the exact Git tag at the deployed checkout.
+
+    The constant above is the fallback for zip/Docker deployments without a
+    .git directory.  On git installs the release tag is authoritative, so a
+    deploy that bumps the tag but forgets the constant still reports the
+    right current version instead of showing a phantom update.
+    """
+    try:
+        root = root or os.path.dirname(os.path.abspath(__file__))
+        tag = subprocess.check_output(
+            ["git", "-C", root, "describe", "--tags", "--exact-match", "HEAD"],
+            stderr=subprocess.DEVNULL, timeout=2).decode("utf-8", "replace").strip()
+        if tag.startswith("v") and version_tuple(tag) >= version_tuple(VERSION):
+            return tag
+    except Exception:
+        pass
+    return VERSION
+
 SOLO_MODEL_ALIASES = {
     "Seed-Code": "Doubao-Seed-Code",
     "DeepSeek-V4-Flash": "DeepSeek-V4-Flash-Official",
