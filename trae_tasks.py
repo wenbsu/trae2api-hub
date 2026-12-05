@@ -12,9 +12,8 @@ Trae 没有 Qoder 那种「每日签到领积分」的任务体系；当前维�
   5. model_probe      模型自动探测
   6. expiry_reminder  access / refresh token、权益包、会话状态的到期提醒
 
-issue #6：调度器后台签到默认 45s + 0~75s 抖动；手动 run_batch_checkin
-默认沿用历史短间隔（1.5s / 显式 gap），避免 /tasks/run HTTP 超时；手动要 45~120s
-错峰时传 interval=45, jitter=75 或设置 TRAE_MANUAL_CHECKIN_*。保活/权益刷新
+自动签到账号之间默认间隔 30 分钟；手动 run_batch_checkin
+默认沿用历史短间隔（1.5s / 显式 gap），避免 /tasks/run HTTP 超时。保活/权益刷新
 沿用 0.2s 节流。sleep/rng 均可注入，测试不会真等数分钟。
 
 所有任务结果原子落盘到 <usage>/tasks.json（**不写任何 token 值**），供看板、
@@ -51,12 +50,12 @@ except Exception:                       # pragma: no cover - 防御半成品仓�
 # 常量与落盘位置
 # ---------------------------------------------------------------------------
 DEFAULT_KEEPALIVE_THRESHOLD = 24 * 3600      # 到期前 24 小时保活（需求口径）
-# issue #6：批量签到默认 45~120 秒错峰（5 个号不再 5 秒内连打上游）。
+# 自动签到账号之间固定错峰 30 分钟，降低上游活动人数限流概率。
 # 真实运行时走 sleep；测试通过 make_pacing(sleep=..., rng=...) 注入，不会真等。
-DEFAULT_CHECKIN_INTERVAL_SECONDS = 45.0
-DEFAULT_CHECKIN_JITTER_SECONDS = 75.0
+DEFAULT_CHECKIN_INTERVAL_SECONDS = 30 * 60.0
+DEFAULT_CHECKIN_JITTER_SECONDS = 0.0
 # 手动 /tasks/run 不能因保守错峰把 HTTP 拖到 3~8 分钟：默认沿用历史的短间隔，
-# 想对手动批量也做 45~120s 错峰时用 interval/jitter 或 TRAE_MANUAL_CHECKIN_*。
+# 手动批量的节流仍通过 interval/jitter 或 TRAE_MANUAL_CHECKIN_* 配置。
 DEFAULT_MANUAL_CHECKIN_INTERVAL_SECONDS = 1.5
 DEFAULT_MANUAL_CHECKIN_JITTER_SECONDS = 0.0
 # 上游签到活动有全局参与人数限制，遇到明确的繁忙响应时短暂退避重试。

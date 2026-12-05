@@ -4,7 +4,7 @@
 调度器的职责是**维护巡检**：
   每日 09:00 / 21:00 各加 0~25 分钟随机窗口抖动（issue #6），另加进程启动巡检；
   按 trae_tasks.TASK_ORDER 执行签到 / 保活 / 权益用量 / 目录 / 模型探测 / 到期提醒。
-  签到账号之间默认 45~120 秒错峰，避免 5 个号在 5 秒内连打上游。
+  自动签到账号之间默认固定间隔 30 分钟，降低上游签到活动限流概率。
 
 状态落盘：<usage>/scheduler.json（tmp + os.replace 原子写）
   · **不写 accounts/**：账号池会扫描该目录下所有 JSON，状态文件放进去会产生
@@ -133,6 +133,12 @@ class Scheduler(object):
         elif env_pacing:
             self.checkin_pacing = trae_tasks.make_pacing("checkin")
             self.checkin_pacing["source"] = "scheduler_env"
+        elif (isinstance(persisted_pacing, dict)
+              and float(persisted_pacing.get("interval") or 0) == 45.0
+              and float(persisted_pacing.get("jitter") or 0) == 75.0):
+            # 迁移旧默认值；保留用户显式配置过的其他节流参数。
+            self.checkin_pacing = trae_tasks.make_pacing("checkin")
+            self.checkin_pacing["source"] = "scheduler_default_migrated"
         elif isinstance(persisted_pacing, dict):
             self.checkin_pacing = trae_tasks.make_pacing(
                 "checkin", interval=persisted_pacing.get("interval"),

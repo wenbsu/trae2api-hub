@@ -86,7 +86,7 @@ except Exception:                           # ImportError / 语法错误都回�
 
 TRAE_CLIENT_SOURCE = "trae_client" if _trae_client is not None else "embedded"
 
-VERSION = "1.7.12"
+VERSION = "1.7.13"
 
 
 def _version_from_git_tag(root=None):

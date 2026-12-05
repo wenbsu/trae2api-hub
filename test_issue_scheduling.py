@@ -189,7 +189,7 @@ class PacingConfigTests(Issue6TestBase):
             "TRAE_TASK_JITTER_SECONDS": "",
         }, clear=False):
             self.assertEqual(trae_tasks.pacing_defaults("checkin"),
-                             {"interval": 45.0, "jitter": 75.0})
+                             {"interval": 1800.0, "jitter": 0.0})
             self.assertEqual(trae_tasks.pacing_defaults("task"),
                              {"interval": 0.2, "jitter": 0.0})
 
@@ -211,7 +211,7 @@ class PacingConfigTests(Issue6TestBase):
             "TRAE_CHECKIN_JITTER_SECONDS": "-9",
         }, clear=False):
             values = trae_tasks.pacing_defaults("checkin")
-            self.assertEqual(values["interval"], 45.0)
+            self.assertEqual(values["interval"], 1800.0)
             self.assertEqual(values["jitter"], 0.0)
 
     def test_make_pacing_injection_does_not_sleep(self):
@@ -520,8 +520,8 @@ class SchedulerJitterTests(Issue6TestBase):
             scheduler = trae_scheduler.Scheduler(
                 pool, state_dir=self.tmp, clock=clock, rng=FakeRng(0.5),
                 schedule_jitter_seconds=0)
-        self.assertEqual(scheduler.checkin_pacing["interval"], 45.0)
-        self.assertEqual(scheduler.checkin_pacing["jitter"], 75.0)
+        self.assertEqual(scheduler.checkin_pacing["interval"], 1800.0)
+        self.assertEqual(scheduler.checkin_pacing["jitter"], 0.0)
         self.assertEqual(scheduler.checkin_pacing["source"],
                          "scheduler_default")
 

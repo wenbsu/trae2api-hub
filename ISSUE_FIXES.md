@@ -28,7 +28,7 @@ POST /settings/model-context 接受 model、label、realm；空 label 清除覆�
 ### 并发与调度
 
 - TRAE_MAX_INFLIGHT：每号默认 2，可显式覆盖；0 保留不限的既有语义。
-- 后台签到：TRAE_CHECKIN_INTERVAL_SECONDS=45、TRAE_CHECKIN_JITTER_SECONDS=75，默认等待 45~120 秒；保活/权益刷新不被签到长等待替代。
+- 后台签到：默认每个账号间隔 30 分钟（TRAE_CHECKIN_INTERVAL_SECONDS=1800、TRAE_CHECKIN_JITTER_SECONDS=0）；保活/权益刷新不被签到长等待替代。
 - 调度窗口：09:00 / 21:00 加 0~25 分钟抖动，TRAE_SCHEDULE_JITTER_SECONDS 可覆盖；未到点窗口持久化，重启不重新掷骰。
 - 手动 HTTP 保持显式 gap 的历史短间隔，避免原同步接口因新增数分钟等待而超时。需要手动也错峰时使用 TRAE_MANUAL_CHECKIN_INTERVAL_SECONDS / TRAE_MANUAL_CHECKIN_JITTER_SECONDS；此时请求耗时会相应增长。
 
