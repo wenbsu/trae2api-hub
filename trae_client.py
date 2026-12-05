@@ -1372,7 +1372,15 @@ def claim_checkin(account, realm=None, timeout=30):
     body = {"req_source": _checkin_req_source(realm)}
     raw = request_json(account, realm, PATH_CHECKIN_CLAIM, body, base="ug",
                        timeout=timeout)
-    raw_ok = isinstance(raw, dict) and raw.get("code") in (0, None)
+    # The upstream has returned both numeric and string zero codes. Some
+    # accepted responses omit code entirely and only contain message=success.
+    # Do not use the follow-up status.checked_in field as the success signal:
+    # it is stale/false for a subset of otherwise accepted claims.
+    raw_code = raw.get("code") if isinstance(raw, dict) else object()
+    raw_message = str((raw or {}).get("message") or "").strip().lower() \
+        if isinstance(raw, dict) else ""
+    raw_ok = (raw_code is None or raw_code == 0 or raw_code == "0"
+              or raw_message == "success")
     after = {}
     try:
         after = checkin_status(account, realm, timeout=timeout)

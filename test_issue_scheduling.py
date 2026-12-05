@@ -691,6 +691,24 @@ class CheckinClaimRegressionTests(unittest.TestCase):
         self.assertGreaterEqual(result["earned_credit"], 0)
         self.assertEqual(calls[-1], trae_client.PATH_CHECKIN_STATUS)
 
+    def test_claim_string_zero_and_success_message_are_accepted(self):
+        account = {"uid": "fixture", "realm": "cn", "token": "fixture-token"}
+        for claim in ({"code": "0", "message": "success"},
+                      {"message": "success"}):
+            def fake_request_json(acc, realm=None, path="", body=None,
+                                  base="core", timeout=60, method="POST"):
+                if path == trae_client.PATH_CHECKIN_STATUS:
+                    return {"code": 0, "credits": 100,
+                            "checked_in": False, "message": "success"}
+                if path == trae_client.PATH_CHECKIN_CLAIM:
+                    return claim
+                raise AssertionError("unexpected path: %s" % path)
+
+            with mock.patch.object(trae_client, "request_json",
+                                   side_effect=fake_request_json):
+                result = trae_client.claim_checkin(account, realm="cn")
+            self.assertTrue(result["ok"], claim)
+
     def test_claim_status_failure_does_not_negate_success(self):
         account = {"uid": "fixture", "realm": "cn", "token": "fixture-token"}
         status_calls = []
