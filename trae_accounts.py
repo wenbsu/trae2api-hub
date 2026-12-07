@@ -953,6 +953,124 @@ def import_desktop_accounts(client=None, realms=None, path=None, paths=None):
         raise AccountError(error)
     return rows
 
+
+def upload_credential_document(data, filename=""):
+    """把用户上传的 Desktop 凭证 JSON 规整成 storage.json 形态，再走同一解密链路。
+
+    - data 是请求体里解析出的 dict/list（看板读 `storage.json` 后原样上传）。
+    - 顶层是 `storage.json`：取 `iCubeAuthInfo://icube.cloudide` 条目解密；
+      顶层是账号文档（本网关导出 / 账号数组）时回退到普通凭证导入。
+    - filename 仅用于错误提示，不做路径解析。
+    """
+    if isinstance(data, dict):
+        blob = data.get("iCubeAuthInfo://icube.cloudide")
+        if isinstance(blob, str) and blob.strip():
+            return {"iCubeAuthInfo://icube.cloudide": blob}
+        if isinstance(blob, dict) and blob.get("token"):
+            return {"iCubeAuthInfo://icube.cloudide": blob}
+        # 不是 storage.json 形态（可能是本网关导出文档 / 单个账号对象）
+        return data
+    return data
+
+
+def _upload_rows_from_blob(data, filename=""):
+    """上传内容 -> 账号行列表。storage.json 形态走 Desktop 解密；其余走普通导入。"""
+    doc = upload_credential_document(data, filename=filename)
+    if not isinstance(doc, dict):
+        return [], "上传内容必须是 JSON 对象（storage.json / 账号文档）"
+    storage_key = doc.get("iCubeAuthInfo://icube.cloudide")
+    if storage_key is not None:
+        client = _load_client()
+        if client is None:
+            return [], "trae_client 不可用，无法解密 Desktop 凭证"
+        parse = getattr(client, "decrypt_icube_blob", None)
+        if not callable(parse):
+            return [], "trae_client 未提供 decrypt_icube_blob()"
+        try:
+            body = parse(storage_key) if isinstance(storage_key, str) else storage_key
+        except Exception as exc:
+            return [], "iCubeAuthInfo 解密失败：%s" % exc
+        if not isinstance(body, dict):
+            return [], "iCubeAuthInfo 正文不是对象"
+        try:
+            ensure_personal_account(body)
+        except Exception as exc:
+            return [], str(exc)
+        row = dict(body)
+        if str(row.get("realm") or "").strip().lower() not in REALMS:
+            row["realm"] = detect_realm(
+                row.get("host") or row.get("domain"),
+                row.get("userRegion") or row.get("user_region"),
+                (row.get("account") or {}).get("storeRegion")
+                if isinstance(row.get("account"), dict) else "")
+        row.setdefault("tokenSource", "upload-storage")
+        row.setdefault("source", "upload:%s" % (filename or "storage.json"))
+        return [row], ""
+    rows, error = _coerce_account_rows(doc)
+    return rows, error
+
+
+def upload_import_credential(data, filename="", preview_only=True,
+                             overwrite=False, realms=None, client=None):
+    """上传登录凭证 -> 脱敏预览 / 真正入库（网关 /accounts/import/upload 入口）。
+
+    返回与 import_desktop 相同的 dict 契约：found / preview / path / accounts /
+    errors / error / imported / updated / skipped。
+    - preview_only=True 只返回脱敏预览，不写盘。
+    - filename 只用于来源标记与错误提示。
+    """
+    pool = _ACTIVE_POOL
+    if pool is None:
+        pool = AccountPool()
+        pool.load()
+    rows, problem = _upload_rows_from_blob(data, filename=filename)
+    result = {"found": len(rows), "preview": bool(preview_only),
+              "path": "upload", "accounts": [], "errors": [],
+              "error": problem, "imported": 0, "updated": 0, "skipped": 0}
+    if problem:
+        result["errors"] = [problem]
+        return result
+    wanted = {str(r).lower() for r in (realms or ()) if r} or None
+    staged = []
+    for index, row in enumerate(rows, start=1):
+        realm = str(row.get("realm") or "").strip().lower()
+        if wanted and realm not in wanted:
+            continue
+        try:
+            account = Account.from_desktop(row, directory=pool.dir)
+            account.uid = _safe_uid(account.uid)
+        except Exception as exc:
+            result["errors"].append("#%d: %s" % (index, exc))
+            continue
+        staged.append(account)
+    result["accounts"] = [a.public() for a in staged]
+    if preview_only:
+        return result
+    imported = updated = 0
+    for account in staged:
+        existing = pool.get(account.uid)
+        if existing is not None:
+            if not overwrite:
+                continue
+            account.added_at = existing.added_at
+            account.usage = existing.usage or account.usage
+            account.entitlement = existing.entitlement or account.entitlement
+            account.enabled = existing.enabled
+            account.weight = existing.weight
+            account.disabled_models = existing.disabled_models
+            pool.accounts[pool.accounts.index(existing)] = account
+            account.save(pool.dir)
+            updated += 1
+        else:
+            pool.add(account)
+            imported += 1
+    result.update({"imported": imported, "updated": updated,
+                   "skipped": max(0, len(staged) - imported - updated)})
+    pool.log("上传凭证导入完成：新增 %d，更新 %d（%s）"
+             % (imported, updated, filename or "storage.json"))
+    return result
+
+
 # ---------------------------------------------------------------------------
 # Account
 # ---------------------------------------------------------------------------

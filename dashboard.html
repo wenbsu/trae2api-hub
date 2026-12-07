@@ -4363,6 +4363,10 @@ input[type=text]:focus,input[type=search]:focus,input[type=password]:focus,input
           <b>扫描本机已登录凭证</b><br>
           <span class="hint" style="margin:0">只读检测桌面 App / CLI 的双区登录态，逐条确认后导入</span>
         </button>
+        <button class="sec" style="text-align:left;padding:12px 14px" onclick="closeLogin();openUploadCredential()">
+          <b>上传登录凭证导入</b><br>
+          <span class="hint" style="margin:0">选择本机 Trae 客户端的 storage.json，解析登录态后确认导入</span>
+        </button>
         <button class="sec" style="text-align:left;padding:12px 14px" onclick="closeLogin();openImport()">
           <b>导入凭证 JSON</b><br>
           <span class="hint" style="margin:0">支持本网关导出文件、账号数组、单账号对象；refreshToken 会一并保留</span>
@@ -4409,6 +4413,41 @@ input[type=text]:focus,input[type=search]:focus,input[type=password]:focus,input
     </div>
     <div class="modal-ft">
       <button class="sec" onclick="closeLogin()">关闭</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-mask" id="uploadCredentialModal">
+  <div class="modal" role="dialog" aria-modal="true" style="width:min(720px,100%)">
+    <div class="modal-hd">
+      <h2>上传登录凭证导入</h2>
+      <button class="modal-x" onclick="closeUploadCredential()" aria-label="关闭">×</button>
+    </div>
+    <div class="modal-bd">
+      <p class="hint" style="margin-top:0">
+        选择本机 Trae / Trae CN 客户端的 <code>User/globalStorage/storage.json</code>，
+        或直接粘贴其内容。网关只在本机解密 <code>iCubeAuthInfo://icube.cloudide</code>，
+        先展示脱敏账号，确认后才会加入账号池；不会改写上传文件。
+      </p>
+      <div style="display:flex;flex-wrap:wrap;gap:8px;margin:12px 0">
+        <button class="primary" onclick="pickUploadCredential()">选择 storage.json</button>
+        <label class="sec" style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;margin:0">
+          <input type="checkbox" id="uploadOverwrite" style="margin:0">
+          覆盖同 UID 账号
+        </label>
+      </div>
+      <textarea id="uploadCredentialPaste" class="mono" rows="5"
+        placeholder='也可以粘贴 storage.json 全文，例如 {"iCubeAuthInfo://icube.cloudide":"tc...","telemetry.deviceId":"..."}'
+        style="width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:8px;
+               padding:9px 12px;color:var(--fg);font:12px/1.6 ui-monospace,monospace;resize:vertical"></textarea>
+      <div style="display:flex;justify-content:flex-end;margin-top:8px">
+        <button class="sec mini" onclick="parseUploadCredential(this)">解析并预览</button>
+      </div>
+      <div id="uploadCredentialBody" style="min-height:20px"><p class="hint">尚未选择文件或粘贴内容。</p></div>
+    </div>
+    <div class="modal-ft">
+      <button class="sec" onclick="closeUploadCredential()">关闭</button>
+      <button id="btnUploadCredentialCommit" class="primary" onclick="commitUploadCredential(this)" disabled>确认导入</button>
     </div>
   </div>
 </div>
@@ -8156,6 +8195,141 @@ function renderImportResult(summary){
 }
 
 /* ---------------- 本机凭证两步扫描导入（官方 App + CLI，双区） ---------------- */
+/* ---------------- 上传登录凭证导入（storage.json / 账号文档） ---------------- */
+var UPLOAD_CREDENTIAL = null;
+var UPLOAD_CREDENTIAL_FILENAME = 'storage.json';
+
+function openUploadCredential(){
+  const m = document.getElementById('uploadCredentialModal');
+  const paste = document.getElementById('uploadCredentialPaste');
+  const body = document.getElementById('uploadCredentialBody');
+  const btn = document.getElementById('btnUploadCredentialCommit');
+  if(paste) paste.value = '';
+  if(body) body.innerHTML = '<p class="hint">尚未选择文件或粘贴内容。</p>';
+  if(btn) btn.disabled = true;
+  UPLOAD_CREDENTIAL = null;
+  UPLOAD_CREDENTIAL_FILENAME = 'storage.json';
+  if(m) m.classList.add('show');
+}
+
+function closeUploadCredential(){
+  const m = document.getElementById('uploadCredentialModal');
+  if(m) m.classList.remove('show');
+  UPLOAD_CREDENTIAL = null;
+}
+
+function pickUploadCredential(){
+  const picker = document.createElement('input');
+  picker.type = 'file';
+  picker.accept = '.json,application/json';
+  picker.onchange = () => {
+    const f = picker.files && picker.files[0];
+    if(!f) return;
+    UPLOAD_CREDENTIAL_FILENAME = f.name || 'storage.json';
+    f.text().then(text => {
+      const body = document.getElementById('uploadCredentialBody');
+      try{
+        const doc = JSON.parse(text);
+        previewUploadCredential(doc);
+      }catch(e){
+        if(body) body.innerHTML = '<p class="hint" style="color:var(--warn)">文件不是合法 JSON: ' + esc(e.message) + '</p>';
+      }
+    });
+  };
+  picker.click();
+}
+
+async function parseUploadCredential(btn){
+  const paste = document.getElementById('uploadCredentialPaste');
+  const text = (paste && paste.value || '').trim();
+  if(!text){ toast('先选择文件或粘贴 storage.json 内容', 'warn'); return; }
+  if(btn){ btn.disabled = true; btn.textContent = '解析中...'; }
+  try{
+    const doc = JSON.parse(text);
+    await previewUploadCredential(doc);
+  }catch(e){
+    const body = document.getElementById('uploadCredentialBody');
+    if(body) body.innerHTML = '<p class="hint" style="color:var(--warn)">内容不是合法 JSON: ' + esc(e.message) + '</p>';
+  }finally{
+    if(btn){ btn.disabled = false; btn.textContent = '解析并预览'; }
+  }
+}
+
+async function previewUploadCredential(doc){
+  const body = document.getElementById('uploadCredentialBody');
+  const btn = document.getElementById('btnUploadCredentialCommit');
+  if(body) body.innerHTML = '<p class="hint">正在解析上传的登录凭证…</p>';
+  if(btn) btn.disabled = true;
+  try{
+    const r = await postJSON('/accounts/import/upload', {
+      data: doc, filename: UPLOAD_CREDENTIAL_FILENAME
+    });
+    const result = r.result || r || {};
+    const rows = result.accounts || [];
+    UPLOAD_CREDENTIAL = {doc: doc, filename: UPLOAD_CREDENTIAL_FILENAME};
+    if(!rows.length){
+      const msg = (result.errors || []).join('；') || (r.error && r.error.message) || '未解析出可导入的账号';
+      if(body) body.innerHTML = '<p class="hint" style="color:var(--warn)">' + esc(msg) + '</p>';
+      return;
+    }
+    renderUploadCredentialPreview(rows);
+    if(btn) btn.disabled = false;
+  }catch(e){
+    if(body) body.innerHTML = '<p class="hint" style="color:var(--warn)">解析失败: ' + esc(formatApiError(e, '解析失败')) + '</p>';
+  }
+}
+
+function renderUploadCredentialPreview(rows){
+  const body = document.getElementById('uploadCredentialBody');
+  if(!body) return;
+  const already = new Set((window.ACCOUNTS || []).map(a => a.uidTail || ''));
+  let html = '<div style="margin:8px 0 6px;font-size:12px;font-weight:600">检测到 '
+    + rows.length + ' 个账号</div><table><thead><tr><th>账号</th><th>区域 / 域名</th><th>有效期</th><th></th></tr></thead><tbody>';
+  rows.forEach(d => {
+    const dup = already.has(d.uidTail || '');
+    html += '<tr>'
+      + '<td><b>' + esc(d.nickname || (d.uid||'').slice(0,8) || '账号') + '</b>'
+      + '<div class="mono" style="font-size:11px;color:var(--dim)">' + esc((d.uid||'').slice(0,8)) + ' · ' + esc(UPLOAD_CREDENTIAL_FILENAME) + '</div></td>'
+      + '<td class="mono" style="font-size:11px">' + esc(d.realm === 'cn' ? '国内版' : '国际版') + ' · ' + esc(d.domain || '-') + '</td>'
+      + '<td>' + esc(d.expiresIn || '未知') + '</td>'
+      + '<td style="text-align:right">' + (dup ? '<span class="badge off">已导入</span>' : '<span class="badge ok">待导入</span>') + '</td>'
+      + '</tr>';
+  });
+  html += '</tbody></table><p class="hint" style="margin-top:8px">确认后仅导入上述账号；同 UID 默认更新（勾选覆盖时替换现有凭证）。</p>';
+  body.innerHTML = html;
+}
+
+async function commitUploadCredential(btn){
+  if(!UPLOAD_CREDENTIAL) return;
+  const ow = document.getElementById('uploadOverwrite');
+  const overwrite = !!(ow && ow.checked);
+  if(btn){ btn.disabled = true; btn.textContent = '导入中...'; }
+  try{
+    const r = await postJSON('/accounts/import/upload', {
+      data: UPLOAD_CREDENTIAL.doc,
+      filename: UPLOAD_CREDENTIAL.filename,
+      confirm: true,
+      overwrite: overwrite
+    });
+    const result = r.result || r || {};
+    const imported = result.accounts || [];
+    const count = imported.length || (typeof result.imported === 'number' ? result.imported : 0);
+    const errors = result.errors || [];
+    if(!count){
+      const msg = errors.map(x => formatApiError(x, '导入失败')).join('；') || '服务端未返回已导入账号';
+      toast('导入失败: ' + msg, 'bad');
+      return;
+    }
+    toast(count > 1 ? ('已导入 ' + count + ' 个账号') : ('已导入 ' + esc(imported[0] && (imported[0].nickname || (imported[0].uid||'').slice(0,8))) + ' 到 ' + (imported[0] && imported[0].realm === 'cn' ? '国内版' : '国际版')));
+    closeUploadCredential();
+    try { await loadAccounts(); } catch(e){ console.warn('上传导入后刷新账号列表失败:', e); }
+    try { await refresh(); } catch(e){ console.warn('上传导入后刷新面板失败:', e); }
+  }catch(e){
+    toast('导入失败: ' + formatApiError(e, '导入失败'), 'bad');
+    if(btn){ btn.disabled = false; btn.textContent = '确认导入'; }
+  }
+}
+
 async function scanDesktop(btn){
   if(btn){ btn.disabled = true; btn.textContent = '扫描中...'; }
   openDesktopScan();

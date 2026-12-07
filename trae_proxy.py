@@ -11610,6 +11610,48 @@ class Handler(BaseHTTPRequestHandler):
                 "accounts": account_views(),
                 "pool_uids": [a.uid for a in POOL.accounts],
             })
+        if path == "/accounts/import/upload":
+            # 用户主动上传登录凭证文件（storage.json / 账号文档）。先只读脱敏预览，
+            # 确认后再落库；不上传时 body 里不包含本机路径，因此不要求 loopback。
+            data = payload.get("data") if "data" in payload else payload
+            filename = str(payload.get("filename") or "storage.json").strip()
+            if not isinstance(data, (dict, list)):
+                return self._error(400, "the uploaded credential must be a "
+                                   "JSON object or array",
+                                   "invalid_request_error")
+            confirm = bool(payload.get("confirm"))
+            overwrite = bool(payload.get("overwrite"))
+            forced_realm = (payload.get("realm") or "").strip().lower() or None
+            if forced_realm and forced_realm not in ("intl", "cn"):
+                return self._error(400, "realm must be intl or cn",
+                                   "invalid_request_error")
+            try:
+                result = trae_accounts.upload_import_credential(
+                    data, filename=filename,
+                    preview_only=not confirm,
+                    overwrite=overwrite,
+                    realms=[forced_realm] if forced_realm else None)
+            except Exception as exc:
+                return self._error(400, "upload import failed: %s" % exc,
+                                   "invalid_request_error")
+            if not isinstance(result, dict):
+                return self._error(502, "invalid upload import response",
+                                   "invalid_request_error")
+            errors = result.get("errors") or []
+            changed = int(result.get("imported") or 0) \
+                + int(result.get("updated") or 0)
+            if errors and not changed:
+                return self._json(400, {"ok": False, "error": {
+                    "message": "; ".join(map(str, errors))[:500],
+                    "type": "invalid_request_error"}, "result": result})
+            log("upload credential import: %d changed" % changed,
+                tag="accounts")
+            return self._json(200, {
+                "ok": True, "imported": result.get("accounts") or [],
+                "result": result,
+                "accounts": account_views(),
+                "pool_uids": [a.uid for a in POOL.accounts],
+            })
         if path == "/accounts/refresh":
             uid = payload.get("uid")
             targets = [POOL.get(uid)] if uid else list(POOL.accounts)

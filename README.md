@@ -1,7 +1,7 @@
 # Trae2API-Hub — 国际版、国内版双区多账号网关中枢
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Release-v1.7.7-2496ED?style=flat-square" alt="Version 1.7.7">
+  <img src="https://img.shields.io/badge/Release-v1.8.2-2496ED?style=flat-square" alt="Version 1.8.2">
   <img src="https://img.shields.io/badge/Python-3.11+-blue.svg?style=flat-square" alt="Python">
   <img src="https://img.shields.io/badge/API-OpenAI_Compatible-412991?style=flat-square" alt="OpenAI API">
   <img src="https://img.shields.io/badge/Dual_Realm-CN_%26_Intl-0DBD8B?style=flat-square" alt="Dual Realm">
@@ -54,6 +54,8 @@
 **支持范围：国内版/国际版个人账号。Trae Enterprise/SaaS 尚未接入**，不是选择 `intl` 即可使用的同一协议；显式企业登录态会在导入、刷新和请求前报 `unsupported_enterprise_account`，不回退个人版主机。详见 [企业版支持说明](docs/ENTERPRISE.md)。
 
 - **浏览器 OAuth 登录**：在「添加账号」选择国内版/国际版，打开官方授权页；支持本机自动回调、远程浏览器粘贴回调、取消与超时处理，详见 [OAuth 登录说明](docs/OAUTH.md)。
+- **扫描本机已登录账号**：只读检测桌面 App / CLI 已保存的双区登录态（`storage.json` 中的 `iCubeAuthInfo://icube.cloudide`），脱敏预览、逐条确认后导入；不联网、不写盘、不踢掉桌面端，原理见 [本机登录扫描说明](docs/DESKTOP_SCAN.md)。
+- **上传登录凭证导入**：直接选择或粘贴 Trae / Trae CN 客户端的 `storage.json`，网关解析其中的登录态并脱敏预览，确认后加入账号池；适用于网关与客户端不在同一台机器、或本机扫描无法访问客户端数据目录的场景。
 - 多账号池、权重、启停、冷却、失败重试与自动轮换
 - 双区独立选号，Key 可绑定固定出口
 - 会话亲和：同一对话优先固定账号，提升上游 prompt cache 命中
@@ -376,6 +378,7 @@ trae2api-hub/
 ├── Dockerfile
 ├── docker-compose.yml
 ├── docs/img/              # 看板截图
+├── docs/DESKTOP_SCAN.md   # 扫描本机已登录账号的原理
 └── .github/workflows/     # 测试 + GHCR 多架构构建
 `§
 
