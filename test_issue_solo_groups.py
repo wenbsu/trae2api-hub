@@ -26,6 +26,9 @@ CASES = (
     ("Seed-Code-solo", SEED), ("Doubao-Seed-Code-solo", SEED),
     (QWEN, QWEN), ("Qwen3.8-Flash", QWEN), ("qwen3-8-flash", QWEN),
     ("Qwen3.8-Flash-solo", QWEN), ("qwen3.8-flash-solo", QWEN),
+    ("Seed-2.2-Turbo", "doubao-seed-2.2-turbo"),
+    ("Coze-2.2-Turbo", "Kuka-T"),
+    ("DeepSeek-V4.1-Flash-1214", "deepseek-v4.1-flash-1214"),
 )
 MESSAGES = [{"role": "user", "content": "hi"}]
 USAGE = {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
@@ -86,16 +89,18 @@ class _TransportFixture:
 
 class SoloTransport(_TransportFixture, unittest.TestCase):
     def test_catalog_groups_and_all_work_models(self):
-        self.assertEqual(P.SOLO_AGENT_ONLY, {SEED, QWEN})
+        agent_only = {SEED, QWEN, "doubao-seed-2.2-turbo", "Kuka-T",
+                      "deepseek-v4.1-flash-1214"}
+        self.assertEqual(P.SOLO_AGENT_ONLY, agent_only)
         canonical = set(P.SOLO_MODEL_ALIASES.values())
         cn_agent_keys = {m["key"] for m in P.trae_catalog.all_models("cn")
                          if "solo_agent" in m.get("groups", ())}
-        self.assertEqual(len(canonical), 20)
+        self.assertEqual(len(canonical), 24)
         self.assertEqual(canonical, cn_agent_keys)
         for key in canonical:
             with self.subTest(key=key):
                 self.assertIn(key, P.SOLO_AGENT_MODELS)
-                self.assertEqual(P.solo_function_for(key), AGENT if key in {SEED, QWEN} else WORK)
+                self.assertEqual(P.solo_function_for(key), AGENT if key in agent_only else WORK)
         for alias, key in CASES:
             with self.subTest(alias=alias):
                 self.assertEqual(P._solo_agent_only_key(alias), key)
@@ -103,11 +108,26 @@ class SoloTransport(_TransportFixture, unittest.TestCase):
             with self.subTest(alias=alias):
                 self.assertIsNone(P._solo_agent_only_key(alias))
 
+    def test_free_client_locks_and_unlocked_model_availability(self):
+        models = P.trae_catalog.models_for_realm("cn")
+        locked = {m["display_name"] for m in models
+                  if m.get("free_access") is False}
+        self.assertEqual(locked, {
+            "GLM-5.4", "MiniMax-M4-Highspeed",
+            "Kimi-K3.1-Pro-Highspeed", "Kimi-K3.1-Pro", "Qwen4-Max",
+        })
+        meta = next(m for m in models if m["key"] == "minimax-m4")
+        with mock.patch.object(P, "model_availability", return_value=True):
+            item = P.model_entry(meta["key"], dict(meta, available=True), realm="cn")
+        self.assertTrue(item["available"])
+        self.assertEqual(item["access"], "solo")
+        self.assertNotIn("upgrade_required", item)
+
     def test_real_request_and_successful_sse_parse(self):
         for alias, key in (*CASES, ("GLM-5.3", "glm-5.3"), ("glm-5.3-solo", "glm-5.3")):
             with self.subTest(alias=alias):
                 result = P.trae_solo_chat(ACCOUNT, {"model": alias, "messages": MESSAGES})
-                self.assert_request(key, AGENT if key in {SEED, QWEN} else WORK)
+                self.assert_request(key, P.solo_function_for(key))
                 self.assertEqual(result["model"], key)
                 self.assertEqual(result["content"], "fixture reply")
                 self.assertEqual(result["finish_reason"], "stop")

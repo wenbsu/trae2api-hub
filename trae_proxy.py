@@ -111,40 +111,31 @@ def _version_from_git_tag(root=None):
     return VERSION
 
 SOLO_MODEL_ALIASES = {
-    "Seed-Code": "Doubao-Seed-Code",
-    "DeepSeek-V4-Flash": "DeepSeek-V4-Flash-Official",
-    "DeepSeek-V4-Pro": "DeepSeek-V4-Pro-Official",
-    "DeepSeek-V4.1-Flash": "deepseek-v4.1-flash",
-    "GLM-5.2": "glm-5.2", "GLM-5.3": "glm-5.3",
-    "GLM-5.3-Flash": "glm-5.3-flash", "GLM-5.3-FlashX": "glm-5.3-flashx",
-    "Kimi-K2.8-Preview": "kimi-k2.8-preview", "Kimi-K3": "kimi-k3",
-    "MiMo-V2.6-Flash": "mimo-v2.6-flash", "MiMo-V2.6-Pro": "mimo-v2.6-pro",
-    "MiniMax-M3": "minimax-m3", "Qwen3.7-Plus": "qwen-3.7-plus",
-    "Qwen3.8-Flash": "qwen3.8-flash", "Qwen3.8-Max": "qwen3.8-max",
-    "Seed-2.1-Pro-0915": "Doubao-Seed-2.1-Pro",
-    "Seed-2.1-Turbo": "Doubao-Seed-2.1-Turbo",
-    "Seed-Evolving": "Doubao-Seed-Evolving",
-    "Step-5-Preview": "step-5-preview",
+    model["key"]: model["key"]
+    for model in trae_catalog.all_models("cn")
+    if "solo_agent" in model.get("groups", ())
+} | {
+    model["display_name"]: model["key"]
+    for model in trae_catalog.all_models("cn")
+    if "solo_agent" in model.get("groups", ())
+    and model.get("chat") and model.get("display_name")
 }
-SOLO_AGENT_MODELS = {
-    "Doubao-Seed-Code", "DeepSeek-V4-Flash-Official", "DeepSeek-V4-Pro-Official",
-    "deepseek-v4.1-flash", "glm-5.2", "glm-5.3", "glm-5.3-flash", "glm-5.3-flashx",
-    "kimi-k2.8-preview", "kimi-k3", "mimo-v2.6-flash", "mimo-v2.6-pro",
-    "minimax-m3", "qwen-3.7-plus", "qwen3.8-flash", "qwen3.8-max",
-    "Doubao-Seed-2.1-Pro", "Doubao-Seed-2.1-Turbo", "Doubao-Seed-Evolving",
-    "step-5-preview",
-} | set(SOLO_MODEL_ALIASES)
+SOLO_AGENT_MODELS = set(SOLO_MODEL_ALIASES)
 
 # 上游 llm_utils_chat 按 function 分组，两组的模型集合不通用：
-#   · solo_work_remote  18 个
-#   · solo_agent_remote 20 个（多出 Doubao-Seed-Code / qwen3.8-flash）
+#   · solo_work_remote  20 个
+#   · solo_agent_remote 25 个（含自定义模型，公共快照会剔除）
 # 把只在 agent 组的模型发给 solo_work_lite，上游不会回 "model not found"，
 # 而是回 4001 "the param is invalid"，很容易被误判成 max_tokens / messages 的问题。
-# 清单来源：
-#   GET /api/remote/v1/models?functions=solo_agent_remote,solo_work_remote,solo_design_remote
-# 实测（2026-11-20）：Seed-Code 在 solo_agent_lite / solo_agent_remote 都能跑，
-# qwen3.8-flash 只有 solo_agent_remote 能跑，所以统一用 remote。
-SOLO_AGENT_ONLY = {"Doubao-Seed-Code", "qwen3.8-flash"}
+SOLO_AGENT_ONLY = {
+    model["key"] for model in trae_catalog.all_models("cn")
+    if "solo_agent" in model.get("groups", ())
+    and "solo_work_lite" not in model.get("groups", ())
+}
+SOLO_WORK_MODELS = {
+    model["key"] for model in trae_catalog.all_models("cn")
+    if "solo_work_lite" in model.get("groups", ())
+}
 
 
 def _solo_agent_only_key(model):
@@ -168,7 +159,9 @@ def _routed_solo_key(model):
 
 def solo_function_for(model):
     """Select the SOLO function for a canonical upstream model key."""
-    return "solo_agent_remote" if model in SOLO_AGENT_ONLY else "solo_work_lite"
+    if model in SOLO_WORK_MODELS and model not in SOLO_AGENT_ONLY:
+        return "solo_work_lite"
+    return "solo_agent_remote"
 
 
 CURRENT_REALM = os.environ.get("TRAE_PROXY_DEFAULT_REALM", "cn")
@@ -1766,8 +1759,38 @@ def account_fetch_credits(account):
                     observed_at = time.time()
                     st = fn(account, realm="cn")
                     if isinstance(st, dict) and st.get("credits") is not None:
-                        trae_accounts.update_checkin_cache(account, st, observed_at,
-                                                           persist=False)
+                        previous = (getattr(account, "extra", {}) or {}).get("checkin")
+                        previous = dict(previous) if isinstance(previous, dict) else {}
+                        prev_checked = previous.get("checked_in") is True
+                        prev_at = previous.get("at") or previous.get("observed_at")
+                        prev_at_text = str(prev_at or "")
+                        prev_ts = trae_accounts._checkin_timestamp(prev_at)
+                        today = time.strftime("%Y-%m-%d", time.localtime(observed_at))
+                        prev_today = (time.strftime("%Y-%m-%d", time.localtime(prev_ts)) == today
+                                      if prev_ts is not None else prev_at_text[:10] == today)
+                        status_checked = bool(st.get("checked_in"))
+                        checked_in = status_checked or (prev_today and prev_checked)
+                        if checked_in and prev_today and prev_checked:
+                            checkin_at = (prev_at_text if prev_at_text[:10] == today
+                                          else time.strftime("%Y-%m-%d %H:%M:%S",
+                                                             time.localtime(prev_ts or observed_at)))
+                        else:
+                            checkin_at = time.strftime("%Y-%m-%d %H:%M:%S",
+                                                       time.localtime(observed_at))
+                        last_checked_at = previous.get("last_checked_at")
+                        if checked_in and not last_checked_at:
+                            last_checked_at = prev_ts if (prev_checked and prev_today) else observed_at
+                        extra = dict(getattr(account, "extra", {}) or {})
+                        extra["checkin"] = {
+                            "at": checkin_at,
+                            "observed_at": observed_at,
+                            "last_checked_at": last_checked_at,
+                            "checked_in": checked_in,
+                            "credits": int(st.get("credits") or 0),
+                            "earned_credit": (int(previous.get("earned_credit") or 0)
+                                              if prev_today else 0),
+                        }
+                        account.extra = extra
                 except Exception as exc:
                     errors.append("checkin_status: %s" % str(exc)[:160])
     if isinstance(raw_usage, dict):
@@ -3185,6 +3208,7 @@ def qoder_model_entries():
             "context_window": row.get("context_window"),
             "thinking": row.get("thinking"),
             "consumption_rate": row.get("consumption_rate"),
+            "price_factor": row.get("consumption_rate"),
             "protocols": ["chat_completions"],
             "aliases": [QODER_PREFIX + key],
         }
@@ -3419,6 +3443,102 @@ def off_peak_active_now(window_start, window_end, tz=None, now=None):
     return cur >= s or cur < e      # 跨午夜窗口（22:00-08:00）
 
 
+def _number_or_none(value):
+    """价格/倍率字段的安全数值转换；布尔值不算价格。"""
+    if value is None or value == "" or isinstance(value, bool):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _minute_label(minute):
+    try:
+        minute = int(minute)
+    except (TypeError, ValueError):
+        return ""
+    if minute == 1440:
+        return "24:00"
+    return "%02d:%02d" % (minute // 60, minute % 60)
+
+
+def _weekdays_label(days):
+    days = sorted({int(d) for d in (days or []) if str(d).isdigit()})
+    if days == [1, 2, 3, 4, 5, 6, 7]:
+        return "每天"
+    if days == [1, 2, 3, 4, 5]:
+        return "工作日"
+    if days == [6, 7]:
+        return "周末"
+    names = {1: "一", 2: "二", 3: "三", 4: "四", 5: "五",
+             6: "六", 7: "日"}
+    return "周" + "、".join(names.get(d, str(d)) for d in days) if days else ""
+
+
+def _off_peak_windows(raw_windows):
+    out = []
+    for raw in raw_windows or []:
+        if not isinstance(raw, dict):
+            continue
+        start = raw.get("start_minute")
+        end = raw.get("end_minute")
+        try:
+            start = int(start)
+            end = int(end)
+        except (TypeError, ValueError):
+            continue
+        if start < 0 or end < 0 or start > 1440 or end > 1440:
+            continue
+        days = [int(d) for d in (raw.get("weekdays") or [])
+                if str(d).isdigit()]
+        out.append({
+            "weekdays": days,
+            "weekday_label": _weekdays_label(days),
+            "start_minute": start,
+            "end_minute": end,
+            "start": _minute_label(start),
+            "end": _minute_label(end),
+        })
+    return out
+
+
+def off_peak_windows_active_now(windows, tz=None, now=None):
+    """按官方 weekdays + minute 窗口判断当前是否处于低谷。"""
+    windows = windows or []
+    if not windows:
+        return None
+    if now is None:
+        now = time.time()
+    import datetime
+    offset_hours = 8
+    if isinstance(tz, str) and tz.upper().startswith("UTC"):
+        match = re.search(r"UTC([+-]\d{1,2})", tz.upper())
+        if match:
+            offset_hours = int(match.group(1))
+    utc = datetime.datetime.fromtimestamp(now, datetime.timezone.utc)
+    local = utc + datetime.timedelta(hours=offset_hours)
+    cur = local.hour * 60 + local.minute
+    weekday = local.isoweekday()
+    previous = 7 if weekday == 1 else weekday - 1
+    for window in windows:
+        start = int(window.get("start_minute") or 0)
+        end = int(window.get("end_minute") or 0)
+        days = set(window.get("weekdays") or [])
+        if start == end:
+            if not days or weekday in days:
+                return True
+        elif start < end:
+            if (not days or weekday in days) and start <= cur < end:
+                return True
+        else:
+            if cur >= start and (not days or weekday in days):
+                return True
+            if cur < end and (not days or previous in days):
+                return True
+    return False
+
+
 def model_availability(mid, realm=None, meta=None):
     """该模型此刻在本机是否「可发车」：有就绪账号 + 未禁用 + 未在模型冷却。
 
@@ -3507,6 +3627,11 @@ def model_entry(mid, meta, realm=None):
     if realm == "intl" and mid in INTL_UPGRADE_MODELS:
         # 官方客户端 restrictedModelKeys：Claude Opus/Sonnet、GPT-6/GPT-5.5
         # 在 Free 计划下只显示锁，需升级套餐；不是风控。
+        item["upgrade_required"] = True
+        item["available"] = False
+        item["access"] = "upgrade_required"
+        item["disabled_reason"] = "需要升级套餐：当前 Free 计划不可用（官方客户端同样加锁）"
+    if realm == "cn" and meta.get("free_access") is False:
         item["upgrade_required"] = True
         item["available"] = False
         item["access"] = "upgrade_required"
@@ -3708,37 +3833,48 @@ def model_entry(mid, meta, realm=None):
     if (meta.get("reasoning") or {}).get("defaultEffort") \
             and "reasoning_default_effort" not in item:
         item["reasoning_default_effort"] = meta["reasoning"]["defaultEffort"]
-    # ---- 计费：峰谷价（官方 promotion） ----
-    price_now = meta.get("price_factor")
-    promo = meta.get("promotion") if isinstance(meta.get("promotion"), dict) else {}
+    # ---- 计费：消费倍率 / 峰谷价 ----
+    # 官方目录的真实字段是 features.consumption_rate.data.rate（消费倍率）；
+    # 部分模型另有 features.activity_discount.data.{current,off_peak}。
+    features = meta.get("features") if isinstance(meta.get("features"), dict) else {}
+    activity = features.get("activity_discount") if isinstance(
+        features.get("activity_discount"), dict) else {}
+    activity_data = activity.get("data") if isinstance(
+        activity.get("data"), dict) else {}
+    current_discount = activity_data.get("current") if isinstance(
+        activity_data.get("current"), dict) else {}
+    off_peak_data = activity_data.get("off_peak") if isinstance(
+        activity_data.get("off_peak"), dict) else {}
+
+    price_now = _number_or_none(meta.get("price_factor"))
+    rate_meta = _number_or_none(meta.get("consumption_rate"))
+    if rate_meta is None:
+        rate_meta = _number_or_none(((features.get("consumption_rate") or {})
+                                     .get("data") or {}).get("rate"))
+    current_rate = _number_or_none(current_discount.get("consumption_rate"))
+    if price_now is None:
+        price_now = current_rate if current_rate is not None else rate_meta
     if price_now is not None:
         item["price_factor"] = price_now
+    if rate_meta is not None:
+        item["consumption_rate"] = rate_meta
+
+    promo = meta.get("promotion") if isinstance(meta.get("promotion"), dict) else {}
     peak = None
-    if promo.get("before_promotion_price_factor") is not None:
-        peak = promo.get("before_promotion_price_factor")
-    elif meta.get("original_price_factor") is not None:
-        peak = meta.get("original_price_factor")
-    if peak is not None:
-        item["price_factor_peak"] = peak
-    # 低谷价 = 峰值 × 折扣（官方 promotion 的定义，与快照抓取时刻无关）。
-    # 旧实现直接把"当前 price_factor"当成低谷价：快照若在非低谷时段抓取，
-    # 报出的低谷价就会等于峰价（看板/客户端据此算错费用）。
-    discount = promo.get("discount_factor")
     valley = None
-    try:
-        if peak is not None and discount and 0 < float(discount) <= 1:
-            valley = round(float(peak) * float(discount), 4)
-    except (TypeError, ValueError):
-        valley = None
-    if valley is None and price_now is not None:
-        valley = price_now
-    if valley is not None:
-        item["price_factor_valley"] = valley
-    # 只要官方给了 promotion 就下发峰谷元数据（不限于"此刻正在打折"）：
-    # 高峰期抓取的快照里 promo.active=False，旧实现会整块跳过，客户端于是
-    # 既看不到低谷窗口、也看不到峰价。active 如实透传官方值，"现在是否处于
-    # 低谷"另由 off_peak_active_now（按本地时间复算）给出。
     if promo:
+        peak = _number_or_none(promo.get("before_promotion_price_factor"))
+        if peak is None:
+            peak = _number_or_none(meta.get("original_price_factor"))
+        discount = _number_or_none(promo.get("discount_factor"))
+        if peak is not None and discount is not None and 0 < discount <= 1:
+            valley = round(peak * discount, 4)
+        if valley is None:
+            valley = price_now
+        if peak is not None:
+            item["price_factor_peak"] = peak
+        if valley is not None:
+            item["price_factor_valley"] = valley
         badge = promo.get("badge") or {}
         desc_p = promo.get("description") or {}
         link = promo.get("link_url") or {}
@@ -3757,13 +3893,56 @@ def model_entry(mid, meta, realm=None):
         item["off_peak_window"] = "%s-%s" % (promo.get("window_start"),
                                              promo.get("window_end"))
         item["promotion"] = promo
-        # 当前是否正处于低谷时段（供看板做视觉高亮；前端亦会按本地时间复算）
         active = off_peak_active_now(promo.get("window_start"),
                                      promo.get("window_end"),
                                      tz=promo.get("timezone"))
         item["off_peak_active_now"] = bool(active)
-    if meta.get("original_price_factor") is not None:
-        item["original_price_factor"] = meta.get("original_price_factor")
+    elif off_peak_data:
+        peak = (_number_or_none(off_peak_data.get("before_consumption_rate"))
+                or _number_or_none(current_discount.get("before_consumption_rate")))
+        valley = _number_or_none(off_peak_data.get("after_consumption_rate"))
+        if valley is None:
+            valley = _number_or_none(current_discount.get("consumption_rate"))
+        windows = _off_peak_windows(off_peak_data.get("time_windows"))
+        timezone = off_peak_data.get("time_zone") or "Asia/Shanghai"
+        active = off_peak_windows_active_now(windows, tz=timezone)
+        if peak is not None:
+            item["price_factor_peak"] = peak
+        if valley is not None:
+            item["price_factor_valley"] = valley
+        if windows:
+            window_text = "、".join(
+                ("%s " % (w.get("weekday_label") or "")) + w.get("start", "") +
+                "-" + w.get("end", "") for w in windows)
+            item["off_peak_window"] = window_text
+        discount_factor = None
+        if peak is not None and valley is not None and peak > 0:
+            discount_factor = round(valley / peak, 4)
+        item["off_peak"] = {
+            "active": bool(active),
+            "window_start": windows[0].get("start") if windows else None,
+            "window_end": windows[0].get("end") if windows else None,
+            "windows": windows,
+            "timezone": timezone,
+            "discount_factor": discount_factor,
+            "badge": "错峰优惠",
+            "description": "官方错峰时段按低谷倍率计费",
+            "source": "activity_discount",
+        }
+        item["off_peak_active_now"] = bool(active)
+
+    original = _number_or_none(current_discount.get("before_consumption_rate"))
+    if original is None:
+        original = _number_or_none(meta.get("original_price_factor"))
+    if original is not None:
+        item["original_price_factor"] = original
+    if not promo and current_discount:
+        item["activity_discount"] = {
+            "type": current_discount.get("discount_type") or "discount",
+            "before": original,
+            "current": price_now,
+            "discount": current_discount.get("discount"),
+        }
     if meta.get("is_free") is not None:
         item["is_free"] = bool(meta.get("is_free"))
     if meta.get("is_new"):
@@ -4207,6 +4386,11 @@ def requested_effort(payload):
 # ---------------------------------------------------------------------------
 UPDATE_CHECK_URL = ("https://api.github.com/repos/shuishuipingan/"
                     "trae2api-hub/releases/latest")
+UPDATE_JSDELIVR_URL = ("https://data.jsdelivr.com/v1/packages/gh/"
+                       "shuishuipingan/trae2api-hub")
+UPDATE_RELEASE_URL = "https://github.com/shuishuipingan/trae2api-hub/releases"
+UPDATE_TARBALL_URL = ("https://codeload.github.com/shuishuipingan/"
+                      "trae2api-hub/tar.gz/refs/tags")
 UPDATE_CHECK_TTL = 300
 _update_cache = {"at": 0.0, "data": None}
 
@@ -4227,6 +4411,32 @@ def version_tuple(value):
     return tuple(out[:3])
 
 
+def _jsdelivr_release_info(data):
+    """Convert jsDelivr's GitHub version list to the release-check contract."""
+    rows = data.get("versions") if isinstance(data, dict) else []
+    versions = []
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        value = str(row.get("version") or "").strip()
+        if value:
+            versions.append(value.lstrip("vV"))
+    if not versions:
+        raise RuntimeError("jsDelivr returned no release versions")
+    latest = max(versions, key=version_tuple)
+    tag = "v" + latest
+    return {
+        "ok": True,
+        "latest": tag,
+        "url": "%s/tag/%s" % (UPDATE_RELEASE_URL, tag),
+        "tarball_url": "%s/%s" % (UPDATE_TARBALL_URL, tag),
+        "published_at": "",
+        "name": "",
+        "has_update": version_tuple(tag) > version_tuple(VERSION),
+        "source": "jsdelivr",
+    }
+
+
 def check_for_update(force=False):
     """检查项目是否有新版本（对比当前 VERSION 与 GitHub 最新 release）。
 
@@ -4239,7 +4449,7 @@ def check_for_update(force=False):
         return cached
     info = {"ok": False, "current": VERSION, "latest": "", "has_update": False,
             "url": "", "tarball_url": "", "published_at": "", "name": "",
-            "checked_at": int(now), "error": ""}
+            "checked_at": int(now), "error": "", "source": ""}
     try:
         url = validate_public_http_url(UPDATE_CHECK_URL)
         req = urllib.request.Request(url, headers={
@@ -4257,9 +4467,25 @@ def check_for_update(force=False):
             "published_at": str(data.get("published_at") or ""),
             "name": str(data.get("name") or ""),
             "has_update": bool(tag) and version_tuple(tag) > version_tuple(VERSION),
+            "source": "github",
         })
-    except Exception as exc:
-        info["error"] = str(exc)[:160]
+    except Exception as github_exc:
+        try:
+            url = validate_public_http_url(UPDATE_JSDELIVR_URL)
+            req = urllib.request.Request(url, headers={
+                "Accept": "application/json",
+                "User-Agent": "trae2api-hub-update-check",
+            })
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            fallback = _jsdelivr_release_info(data)
+            fallback["current"] = VERSION
+            fallback["checked_at"] = int(now)
+            fallback["error"] = ""
+            info = fallback
+        except Exception as fallback_exc:
+            info["error"] = ("GitHub: %s; jsDelivr: %s"
+                             % (str(github_exc)[:120], str(fallback_exc)[:120]))
     _update_cache.update({"at": now, "data": info})
     return info
 

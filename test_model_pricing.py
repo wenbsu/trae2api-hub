@@ -34,6 +34,14 @@ class ModelPricingTests(unittest.TestCase):
         self.assertEqual(item["price_factor"], 0.06)
         self.assertEqual(item["consumption_rate"], 0.06)
 
+    def test_cn_free_plan_locked_model_is_unavailable(self):
+        meta = {"display_name": "GLM-5.4", "free_access": False,
+                "enabled": True, "available": True}
+        item = trae_proxy.model_entry("glm-5.4", meta, realm="cn")
+        self.assertFalse(item["available"])
+        self.assertTrue(item["upgrade_required"])
+        self.assertEqual(item["access"], "upgrade_required")
+
     def test_activity_discount_exposes_original_rate(self):
         meta = {
             "display_name": "Seed-Code",

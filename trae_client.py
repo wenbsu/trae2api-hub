@@ -1505,17 +1505,27 @@ def claim_checkin(account, realm=None, timeout=30, confirm_delay=None, attempts=
         raw = request_json(account, realm, PATH_CHECKIN_CLAIM, body, base="ug",
                            timeout=timeout)
         observed_at = time.time()
-        after = checkin_status(account, realm, timeout=timeout)
         try:
             after = checkin_status(account, realm, timeout=timeout)
+            probe_failed = False
         except Exception:
             after = {}
+            probe_failed = True
         raw_code = raw.get("code") if isinstance(raw, dict) else object()
         raw_message = str((raw or {}).get("message") or "").strip().lower() \
             if isinstance(raw, dict) else ""
+        raw_success_message = raw_message == "success"
         raw_ok = (raw_code is None or raw_code == 0 or raw_code == "0"
-                  or raw_message == "success")
-        if raw_ok or after.get("checked_in") is True:
+                  or raw_success_message)
+        raw_error = classify_error(
+            raw if isinstance(raw, dict) else {"message": str(raw or "")})
+        risk_9074 = (raw_error.get("kind") == "risk"
+                     and str(raw_code).strip() == "9074")
+        if after.get("checked_in") is True:
+            break
+        if probe_failed and raw_ok:
+            break
+        if risk_9074:
             break
         # Upstream answers code:0 while silently dropping rapid claims from one
         # egress, and the status flip lags by ~20s. Re-claim after a pause
@@ -1523,9 +1533,13 @@ def claim_checkin(account, realm=None, timeout=30, confirm_delay=None, attempts=
         if attempt + 1 < tries and delay > 0:
             time.sleep(delay)
     before_credits = int(before.get("credits") or 0)
-    after_credits = int(after.get("credits") or 0) or int(before.get("credits") or 0)
-    earned = max(0, after_credits - int(before.get("credits") or 0))
-    ok = bool(raw_ok)
+    after_credits = int(after.get("credits") or 0)
+    earned = max(0, after_credits - before_credits)
+    checked = after.get("checked_in")
+    checked = checked if isinstance(checked, bool) else None
+    if checked is not True and raw_success_message and raw_ok:
+        checked = True
+    ok = bool(probe_failed and raw_ok) or (checked is True and raw_ok)
     error = {"kind": None, "retryable": False} if ok else classify_error(
         raw if isinstance(raw, dict) else {"message": str(raw or "")})
     claim_message = str((raw or {}).get("message") or "").strip() \
@@ -1543,9 +1557,10 @@ def claim_checkin(account, realm=None, timeout=30, confirm_delay=None, attempts=
         if not detail:
             detail = "领取接口未返回成功响应"
         message = "签到领取失败：%s" % detail
-    return {"ok": ok, "checked_in": bool(after.get("checked_in") or ok),
+    return {"ok": ok, "checked_in": checked,
             "already": False, "credits": after_credits,
             "earned_credit": earned,
+            "observed_at": observed_at,
             "error_kind": error.get("kind"),
             "retryable": bool(error.get("retryable")),
             "message": message,

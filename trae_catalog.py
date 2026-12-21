@@ -20,7 +20,7 @@ code_review_summary / refactor / solo_agent。
 "chat 面"按 CHAT_GROUPS_PRIORITY 逐组合并去重：
 
     国际版 10 个（chat_v3 / builder_v3 / builder 三组同集）
-    国内版 20 个（chat_v3）
+    国内版 24 个（solo_agent 为主，兼容旧 chat_v3）
 
 模型对象里**全是上游真字段**，本模块不造：
     name（上游 model_name）/ display_name / model_type / multimodal /
@@ -95,7 +95,7 @@ SNAPSHOT_FILES = {"intl": "trae_catalog_intl.json",
                   "cn": "trae_catalog_cn.json"}
 
 #: chat 面分组优先级（前者优先；同 key 以先出现者为准）
-CHAT_GROUPS_PRIORITY = ("chat_v3", "builder_v3", "builder")
+CHAT_GROUPS_PRIORITY = ("chat_v3", "solo_agent", "builder_v3", "builder")
 
 #: 快照 schema 版本（结构变更时 +1，_refresh_catalog 会写入）
 SNAPSHOT_SCHEMA = 1
@@ -315,6 +315,9 @@ def normalize_model(raw, groups=()):
 
     rate = ((feats.get("consumption_rate") or {}).get("data") or {}).get("rate")
     entry["consumption_rate"] = rate if isinstance(rate, (int, float)) else None
+    identities = ((feats.get("access") or {}).get("data") or {}).get("identity_list")
+    entry["identity_list"] = list(identities) if isinstance(identities, list) else []
+    entry["free_access"] = 0 in entry["identity_list"] if entry["identity_list"] else None
     entry["price"] = None                   # 官方目录无货币价格 —— 留空
     entry["enabled"] = bool(raw.get("status")) and raw.get("selectable") is not False
 
