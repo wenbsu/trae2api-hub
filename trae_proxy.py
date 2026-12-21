@@ -88,7 +88,7 @@ except Exception:                           # ImportError / 语法错误都回�
 
 TRAE_CLIENT_SOURCE = "trae_client" if _trae_client is not None else "embedded"
 
-VERSION = "1.9.0"
+VERSION = "1.10.0"
 
 SOLO_MODEL_ALIASES = {
     "Seed-Code": "Doubao-Seed-Code",
@@ -6305,12 +6305,35 @@ def _open_solo_chat(account, body_bytes, timeout):
     return urllib.request.urlopen(req, timeout=timeout)
 
 
+def _solo_cached_tokens(event):
+    """Return the reported prompt-cache count, or None if no valid count was provided.
+
+    Only prompt-side sources are read: a count found under
+    completion_tokens_details would be misattributed to the prompt cache.
+    """
+    for source in (event, event.get("prompt_tokens_details")):
+        if not isinstance(source, dict):
+            continue
+        for key in ("prompt_cache_hit_tokens", "cache_read_input_tokens", "cached_tokens"):
+            raw = source.get(key)
+            if isinstance(raw, bool) or not isinstance(raw, (int, str)):
+                continue
+            try:
+                count = int(raw)
+            except ValueError:
+                continue
+            if count >= 0:
+                return count
+    return None
+
+
 def _solo_deltas(resp):
     """Yield (chat delta, finish reason, usage). Release calls only after validation."""
     has_text = False
     tool_slots = {}
     finish_reason = None
     usage = None
+    cached_tokens = None
     for raw_line in resp:
         line = raw_line.decode("utf-8", "replace").strip()
         if line.startswith("data:") and line[5:].strip() == "[DONE]":
@@ -6355,6 +6378,9 @@ def _solo_deltas(resp):
                     slot["arguments"] += fragment
         if event.get("finish_reason"):
             finish_reason = str(event["finish_reason"])
+        reported_cache = _solo_cached_tokens(event)
+        if reported_cache is not None:
+            cached_tokens = reported_cache
         if "prompt_tokens" in event:
             try:
                 usage = {key: int(event.get(key) or 0) for key in
@@ -6376,9 +6402,13 @@ def _solo_deltas(resp):
         finish_reason = "tool_calls"
     elif not has_text:
         raise UpstreamStatus(502, "solo returned empty content")
-    if usage is not None:
-        yield None, None, usage
+    # Wire order matches the buffered replay and OpenAI: the finish chunk comes
+    # first, then the standalone usage chunk (choices=[]) as the last data frame.
     yield {}, finish_reason, None
+    if usage is not None:
+        if cached_tokens is not None:
+            usage["prompt_tokens_details"] = {"cached_tokens": cached_tokens}
+        yield None, None, usage
 
 
 def trae_solo_chat(account, payload, timeout=180):
@@ -7376,6 +7406,7 @@ def realm_model_throttled(realm, model):
 
 
 def extract_session_key(headers, payload):
+    metadata = payload.get("metadata")
     key = (
         headers.get("X-Conversation-Id") or
         headers.get("Conversation-Id") or
@@ -7383,7 +7414,7 @@ def extract_session_key(headers, payload):
         headers.get("Session-Id") or
         payload.get("conversation_id") or
         payload.get("session_id") or
-        (payload.get("metadata") or {}).get("conversation_id")
+        (metadata.get("conversation_id") if isinstance(metadata, dict) else None)
     )
     if key:
         return str(key).strip()
@@ -7660,7 +7691,7 @@ def should_retry_envelope(exc, emitted_bytes, attempt):
 
 
 def aggregate_with_envelope_retry(resp, payload, session_key, realm, model,
-                                  holder, account, *, opener=None):
+                                  holder, account, *, opener=None, session_scope=None):
     """非流式：流内瞬时错误信封 / 传输抖动 -> 重开上游重新聚合。
 
     仅用于客户端尚未收到任何字节的非流式路径。返回 (chat_obj, account)：
@@ -7688,7 +7719,8 @@ def aggregate_with_envelope_retry(resp, payload, session_key, realm, model,
                 time.sleep(attempt + 1)
                 try:
                     new_resp, account, _ = opener(
-                        payload, session_key=session_key, target_realm=realm)
+                        payload, session_key=session_key, target_realm=realm,
+                        session_scope=session_scope)
                 except TerminalProviderError:
                     raise
                 except Exception as reopen_exc:
@@ -7712,7 +7744,8 @@ def aggregate_with_envelope_retry(resp, payload, session_key, realm, model,
                 time.sleep(attempt + 1)
                 try:
                     new_resp, account, _ = opener(
-                        payload, session_key=session_key, target_realm=realm)
+                        payload, session_key=session_key, target_realm=realm,
+                        session_scope=session_scope)
                 except TerminalProviderError:
                     raise
                 except Exception as reopen_exc:
@@ -7787,7 +7820,8 @@ def pool_guard(account, model, realm, tokens=0):
     return bool(result), "", ""
 
 
-def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None, *, solo_model=None):
+def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None, *,
+                     solo_model=None, session_scope=None):
     """构造 Trae 请求体并打开上游 SSE。返回 (resp, account, body_bytes)。
 
     usage_ctx：可选**出参** dict，回填推理档位审计信息（effort_requested =
@@ -7828,11 +7862,17 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None, 
         usage_ctx["realm"] = realm
         usage_ctx["model_key"] = model_key
 
+    session_scope = session_scope or (usage_ctx or {}).get("session_scope")
     if not session_key:
         session_key = derive_affinity_key(body_obj.get("messages"))
         if session_key and AFFINITY_DEBUG:
             log("affinity: derived %s for %d msgs"
                 % (session_key, len(body_obj.get("messages") or [])))
+    if session_key and session_scope:
+        # Affinity is per caller: two API keys that happen to use the same
+        # conversation id (or the same prompt prefix) must not be able to pin
+        # each other onto one upstream account.
+        session_key = (session_scope, session_key)
 
     total = _realm_ready_total(realm, model)
     tried = set()
@@ -9664,6 +9704,14 @@ class Handler(BaseHTTPRequestHandler):
         """Realm bound to the key this request used, or "" when unbound."""
         return (self.key_entry or {}).get("realm") or ""
 
+    def _session_scope(self, kind="raw"):
+        """Namespace affinity keys by the calling API key id ("" when keyless)."""
+        return (kind, self._key_id_for_usage())
+
+    def _scoped_session_key(self, raw, kind="raw"):
+        """Explicit client session id, isolated per API key."""
+        return (self._session_scope(kind), str(raw).strip()) if raw else None
+
     def _key_id_for_usage(self):
         """usage 行归属用的 API key 标识（panel 分配的 id / legacy / launcher）。
 
@@ -11004,11 +11052,120 @@ class Handler(BaseHTTPRequestHandler):
                 enforce_model_context(payload, solo_key, "cn")
         except UpstreamStatus as exc:
             return self._error(exc.status, exc.detail, "invalid_request_error")
-        account = POOL.pick(realm="cn") if POOL else None
+        session_key = extract_session_key(getattr(self, "headers", {}), payload)
+        if session_key:
+            session_key = ("solo", self._key_id_for_usage(), session_key)
+        account = POOL.pick(realm="cn", session_key=session_key) if POOL else None
         if not account:
             return self._error(503, "no CN account available", "server_error")
         started = time.monotonic()
         request_id = uuid.uuid4().hex
+        # Chat Completions streams incrementally; the explicit agent endpoint and
+        # every other caller keep the buffered replay. Bare Handler instances
+        # (self tests) have no path and therefore stay on the buffered path.
+        if payload.get("stream") and str(getattr(self, "path", "")).split("?", 1)[0] in (
+                "/v1/chat/completions", "/chat/completions"):
+            try:
+                trae_accounts.ensure_personal_account(account)
+                body = json.dumps(_solo_body(payload, solo_key or model),
+                                  ensure_ascii=False).encode("utf-8")
+                upstream = _open_solo_chat(account, body, 180)
+            except (SoloRequestError, SoloImageError) as exc:
+                return self._error(400, str(exc), "invalid_request_error")
+            except Exception as exc:
+                record_error(model, 502, str(exc)[:200],
+                             elapsed_ms=int((time.monotonic()-started)*1000))
+                return self._error(502, "Trae SOLO upstream failed: %s" % exc,
+                                   "upstream_error")
+            holder = {"requested_model": model, "solo_model": solo_key or model,
+                      "account": account}
+
+            def _http_error(exc):
+                record_error(model, exc.status, exc.detail,
+                             elapsed_ms=int((time.monotonic()-started)*1000))
+                msg, kind = _upstream_status_message(exc)
+                return self._json(exc.status, {"error": {
+                    "message": msg, "type": kind, "code": exc.provider_code}})
+
+            def _account_usage():
+                record_usage(model, holder.get("usage"), stream=True,
+                             elapsed_ms=int((time.monotonic()-started)*1000),
+                             account=account.uid, key_id=self._key_id_for_usage(),
+                             fp=prompt_fingerprint(payload.get("messages")),
+                             request_id=request_id)
+
+            frames = iter_inner_sse(upstream, holder=holder)
+            try:
+                # No SSE headers before the first upstream chunk: a first-frame
+                # failure must keep its HTTP status and business code.
+                first = next(frames)
+            except StopIteration:
+                upstream.close()
+                record_error(model, 502, "solo returned no stream frames",
+                             elapsed_ms=int((time.monotonic()-started)*1000))
+                return self._error(502, "Trae SOLO upstream returned no content",
+                                   "upstream_error")
+            except TerminalProviderError as exc:
+                upstream.close()
+                return _http_error(exc)
+            except UpstreamStatus as exc:
+                upstream.close()
+                status = _to_int_status(exc.status)
+                record_error(model, status, exc.detail,
+                             elapsed_ms=int((time.monotonic()-started)*1000))
+                msg, etype = friendly_upstream_error(status, exc.detail)
+                return self._error(status, msg, etype)
+            except Exception as exc:
+                upstream.close()
+                record_error(model, 502, str(exc)[:200],
+                             elapsed_ms=int((time.monotonic()-started)*1000))
+                return self._error(502, "Trae SOLO upstream failed: %s" % exc,
+                                   "upstream_error")
+
+            def _chained():
+                yield first
+                for frame in frames:
+                    yield frame
+
+            begun = False
+            try:
+                self._sse_begin()
+                begun = True
+                for frame in sse_with_heartbeat(_chained(), self._sse_write):
+                    self._sse_write(frame)
+                self._sse_write(b"data: [DONE]\n\n")
+                _account_usage()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                # Client went away; tokens already produced upstream are still
+                # accounted for, like the raw chat path. Never counted twice.
+                self.close_connection = True
+                _account_usage()
+            except Exception as exc:
+                status = _to_int_status(getattr(exc, "status", 502))
+                detail = getattr(exc, "detail", None) or str(exc)
+                record_error(model, status, str(detail)[:200],
+                             elapsed_ms=int((time.monotonic()-started)*1000))
+                if isinstance(exc, TerminalProviderError):
+                    msg, etype = _upstream_status_message(exc)
+                    code = exc.provider_code
+                elif isinstance(exc, UpstreamStatus):
+                    msg, etype = friendly_upstream_error(status, detail)
+                    code = status
+                else:
+                    msg, etype, code = ("Trae SOLO upstream failed: %s" % exc,
+                                        "upstream_error", status)
+                try:
+                    self._sse_write(("data: " + json.dumps({"error": {
+                        "message": msg, "type": etype, "code": code}},
+                        ensure_ascii=False) + "\n\n").encode("utf-8"))
+                    self._sse_write(b"data: [DONE]\n\n")
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    self.close_connection = True
+            finally:
+                upstream.close()
+                if begun and not self.close_connection:
+                    self._sse_end()
+            return
         try:
             result = trae_solo_chat(account, {**payload, "model": model})
         except (SoloRequestError, SoloImageError) as exc:
@@ -11576,7 +11733,9 @@ class Handler(BaseHTTPRequestHandler):
             payload, catalog_meta=meta, supported=supported_efforts(meta))
         model = chat_req.get("model") or payload.get("model") or "auto"
         want_stream = bool(payload.get("stream"))
-        session_key = extract_session_key(self.headers, chat_req)
+        session_key = self._scoped_session_key(
+            extract_session_key(self.headers, chat_req))
+        session_scope = self._session_scope()
         fp = prompt_fingerprint(chat_req.get("messages"))
         t_start = time.time()
         # ---- 形态决策单点：在这里算唯一一次，随 chat_req 下传 ----
@@ -11590,7 +11749,7 @@ class Handler(BaseHTTPRequestHandler):
                chat_req.get("reasoning_effort"),
                bool(chat_req.get("_qd_structured"))))
         try:
-            usage_ctx = {}
+            usage_ctx = {"session_scope": self._session_scope()}
             deg = self._prepare_degrade(chat_req.get("model") or model, req_realm)
             if deg:
                 _orig = chat_req.get("model") or model
@@ -11702,7 +11861,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 chat_obj, account = aggregate_with_envelope_retry(
                     upstream, chat_req, session_key, req_realm, model,
-                    holder, account)
+                    holder, account, session_scope=self._session_scope())
             except TerminalProviderError as exc:
                 return self._terminal_provider_error(exc, model, t_start)
             except UpstreamStatus as exc:
@@ -11728,7 +11887,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _handle_responses(self, payload):
         """Serve /v1/responses by translating to chat completions upstream."""
-        session_key = extract_session_key(self.headers, payload)
+        session_key = self._scoped_session_key(
+            extract_session_key(self.headers, payload))
+        session_scope = self._session_scope()
         custom_names = custom_tool_names(payload.get("tools"))
         chat_req = responses_to_chat(payload)
         model = payload.get("model") or "auto"
@@ -11745,7 +11906,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             # 自动换区：同上（Responses 的模型在 chat_req 里）
             req_realm = self._effective_realm(chat_req.get("model") or model)
-            usage_ctx = {}          # P1-3：推理档位审计出参（下传给 open_upstream）
+            usage_ctx = {"session_scope": self._session_scope()}   # P1-3：推理档位审计出参
             deg = self._prepare_degrade(chat_req.get("model") or model, req_realm)
             if deg:
                 _orig = chat_req.get("model") or model
@@ -11942,7 +12103,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 chat_obj, account = aggregate_with_envelope_retry(
                     upstream, chat_req, session_key, req_realm, model,
-                    holder, account, opener=opener)
+                    holder, account, opener=opener,
+                    session_scope=self._session_scope())
             except TerminalProviderError as exc:
                 return self._terminal_provider_error(exc, model, t_start)
             except UpstreamStatus as exc:
@@ -12204,7 +12366,9 @@ class Handler(BaseHTTPRequestHandler):
         # 保持原始终端 stream 意图
         want_stream = bool(payload.get("stream"))
         # 转换统一在 build_trae_body 内做（压平/parts/工具注入）
-        session_key = extract_session_key(self.headers, payload)
+        session_key = self._scoped_session_key(
+            extract_session_key(self.headers, payload))
+        session_scope = self._session_scope()
         fp = prompt_fingerprint(payload.get("messages"))
         t_start = time.time()
         effort = requested_effort(payload)   # 与 usage 记账、请求体构造同源
@@ -12214,7 +12378,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             # 自动换区：未显式指定且未绑 Key 时，按模型归属决定出口
             req_realm = self._effective_realm(model)
-            usage_ctx = {}          # P1-3：推理档位审计出参（下传给 open_upstream）
+            usage_ctx = {"session_scope": self._session_scope()}   # P1-3：推理档位审计出参
             deg = self._prepare_degrade(model, req_realm)
             if deg:
                 _orig = model
@@ -12382,7 +12546,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 result, account = aggregate_with_envelope_retry(
                     upstream, payload, session_key, req_realm, model,
-                    holder, account)
+                    holder, account, session_scope=self._session_scope())
             except TerminalProviderError as exc:
                 return self._terminal_provider_error(exc, model, t_start)
             except UpstreamStatus as exc:
