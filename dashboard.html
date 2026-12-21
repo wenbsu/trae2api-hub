@@ -4363,10 +4363,6 @@ input[type=text]:focus,input[type=search]:focus,input[type=password]:focus,input
           <b>扫描本机已登录凭证</b><br>
           <span class="hint" style="margin:0">只读检测桌面 App / CLI 的双区登录态，逐条确认后导入</span>
         </button>
-        <button class="sec" style="text-align:left;padding:12px 14px" onclick="closeLogin();openUploadCredential()">
-          <b>上传登录凭证导入</b><br>
-          <span class="hint" style="margin:0">选择本机 Trae 客户端的 storage.json，解析登录态后确认导入</span>
-        </button>
         <button class="sec" style="text-align:left;padding:12px 14px" onclick="closeLogin();openImport()">
           <b>导入凭证 JSON</b><br>
           <span class="hint" style="margin:0">支持本网关导出文件、账号数组、单账号对象；refreshToken 会一并保留</span>
@@ -4413,41 +4409,6 @@ input[type=text]:focus,input[type=search]:focus,input[type=password]:focus,input
     </div>
     <div class="modal-ft">
       <button class="sec" onclick="closeLogin()">关闭</button>
-    </div>
-  </div>
-</div>
-
-<div class="modal-mask" id="uploadCredentialModal">
-  <div class="modal" role="dialog" aria-modal="true" style="width:min(720px,100%)">
-    <div class="modal-hd">
-      <h2>上传登录凭证导入</h2>
-      <button class="modal-x" onclick="closeUploadCredential()" aria-label="关闭">×</button>
-    </div>
-    <div class="modal-bd">
-      <p class="hint" style="margin-top:0">
-        选择本机 Trae / Trae CN 客户端的 <code>User/globalStorage/storage.json</code>，
-        或直接粘贴其内容。网关只在本机解密 <code>iCubeAuthInfo://icube.cloudide</code>，
-        先展示脱敏账号，确认后才会加入账号池；不会改写上传文件。
-      </p>
-      <div style="display:flex;flex-wrap:wrap;gap:8px;margin:12px 0">
-        <button class="primary" onclick="pickUploadCredential()">选择 storage.json</button>
-        <label class="sec" style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;margin:0">
-          <input type="checkbox" id="uploadOverwrite" style="margin:0">
-          覆盖同 UID 账号
-        </label>
-      </div>
-      <textarea id="uploadCredentialPaste" class="mono" rows="5"
-        placeholder='也可以粘贴 storage.json 全文，例如 {"iCubeAuthInfo://icube.cloudide":"tc...","telemetry.deviceId":"..."}'
-        style="width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:8px;
-               padding:9px 12px;color:var(--fg);font:12px/1.6 ui-monospace,monospace;resize:vertical"></textarea>
-      <div style="display:flex;justify-content:flex-end;margin-top:8px">
-        <button class="sec mini" onclick="parseUploadCredential(this)">解析并预览</button>
-      </div>
-      <div id="uploadCredentialBody" style="min-height:20px"><p class="hint">尚未选择文件或粘贴内容。</p></div>
-    </div>
-    <div class="modal-ft">
-      <button class="sec" onclick="closeUploadCredential()">关闭</button>
-      <button id="btnUploadCredentialCommit" class="primary" onclick="commitUploadCredential(this)" disabled>确认导入</button>
     </div>
   </div>
 </div>
@@ -4790,6 +4751,13 @@ function adminSyncGroups(){
   const dl=document.getElementById('adminGroupNames');
   if(dl) dl.innerHTML=adminGroups().filter(Boolean).map(g=>'<option value="'+esc(g)+'"></option>').join('');
 }
+async function adminEditGroup(uid, btn){
+  const a=(window.ACCOUNTS||[]).find(a=>String(a.uid)===String(uid)); if(!a)return;
+  const group=prompt('账号分组（留空移至未分组）：',a.group||'');if(group===null)return;
+  btn.disabled=true;
+  try{await postJSON('/admin/accounts/group',{uids:[uid],group:group.trim()});await loadAccounts();toast('账号分组已更新','ok');}
+  catch(e){toast('分组保存失败：'+e.message,'bad');}finally{btn.disabled=false;}
+}
 async function adminGroupAction(action,btn){
   const sel=document.getElementById('acctGroupFilter'), status=document.getElementById('adminGroupStatus');
   if(!sel || sel.value==='*'){toast('先选择一个具体分组（可选未分组）','warn');return;}
@@ -4820,9 +4788,9 @@ async function adminRenderOverview(){
   const list=window.ACCOUNTS||[];
   const n=v=>v==null?'—':fmt(v);
   const totalTokens=u=>u.total_tokens??u.tokens;
-  const max=Math.max(1,...list.map(a=>Number(totalTokens(USAGE_BY_ACCOUNT[a.uidHash||a.uid]||{}))||0));
+  const max=Math.max(1,...list.map(a=>Number(totalTokens(USAGE_BY_ACCOUNT[a.uid]||{}))||0));
   box.innerHTML=list.length?'<table><thead><tr><th>账号 / 分组</th><th>状态</th><th>剩余积分</th><th>累计请求</th><th>累计 Token</th><th style="width:24%">Token 相对占比</th></tr></thead><tbody>'+list.map(a=>{
-    const u=USAGE_BY_ACCOUNT[a.uidHash||a.uid]||{},v=totalTokens(u);const state=!a.enabled?'停用':a.inCooldown?'冷却':a.expiresIn==='expired'?'过期':a.lastError?'有错误记录':'已启用';
+    const u=USAGE_BY_ACCOUNT[a.uid]||{},v=totalTokens(u);const state=!a.enabled?'停用':a.inCooldown?'冷却':a.expiresIn==='expired'?'过期':a.lastError?'有错误记录':'已启用';
     return '<tr><td><b>'+esc(a.nickname||a.uid)+'</b><div class="hint" style="margin:0">'+esc(a.group||'未分组')+' · '+esc(a.realm||'intl')+'</div></td><td>'+esc(state)+'</td><td>'+n(a.credits&&a.credits.remain)+'</td><td>'+n(u.requests)+'</td><td>'+n(v)+'</td><td><span class="bar-fill" style="width:'+(v==null?0:Math.max(0,Number(v)/max*100))+'%;min-width:0"></span></td></tr>';
   }).join('')+'</tbody></table>':'<div class="stat-empty">尚无账号。添加或导入账号后显示真实横向对比。</div>';
   const enabled=list.filter(a=>a.enabled), cooldown=list.filter(a=>a.inCooldown), errors=list.filter(a=>a.lastError), unknown=list.filter(a=>!a.credits);
@@ -6014,8 +5982,7 @@ async function loadModels(){
     if(request===MODEL_CATALOG_REQUEST && getModelCatalogRealm()===realm){
       MODELS_DATA = MODELS_CACHE[realm];
       renderAvailableModels();
-      renderModelCatalogRealm(realm,'共 '+MODELS_DATA.length+' 个模型 · '+
-        (r.catalog_source==='dynamic'?'官方实时目录':'本地快照回退'));
+      renderModelCatalogRealm(realm,'共 '+MODELS_DATA.length+' 个模型');
     }
   }catch(e){
     if(request===MODEL_CATALOG_REQUEST && getModelCatalogRealm()===realm){
@@ -6033,7 +6000,7 @@ function renderAvailableModels(){
   if(!tb) return;
   const countEm = document.getElementById('availModelCount');
   if(countEm){
-    const openN = MODELS_DATA.filter(m => m.enabled !== false).length;
+    const openN = MODELS_DATA.filter(m => m.enabled !== false && m.available !== false).length;
     countEm.textContent = '(共 ' + MODELS_DATA.length + ' 个 · 开放 ' + openN + ' 个)';
   }
   if(!MODELS_DATA.length){
@@ -6043,43 +6010,27 @@ function renderAvailableModels(){
   tb.innerHTML = MODELS_DATA.map(m => {
     // 1. 峰谷价 / 消费倍率（官方 promotion + price_factor）
     const pf2 = v => Number(v).toFixed(2) + 'x';
-    const promo = m.off_peak || null;
+    const promo = (m.off_peak && m.off_peak.active) ? m.off_peak : null;
     const peak = (m.price_factor_peak != null) ? Number(m.price_factor_peak) : null;
     const valley = (m.price_factor_valley != null) ? Number(m.price_factor_valley)
                  : ((m.price_factor != null) ? Number(m.price_factor) : null);
     const orig = (m.original_price_factor != null) ? Number(m.original_price_factor) : null;
     // 当前是否正处于低谷时段：优先后端字段，再按浏览器本地时间即时复算
     // （窗口跨午夜，如 22:00-08:00；看板刷新间隔内也会随时间自动切换）
-    const toMin = s => { const p = String(s || '').split(':'); return (parseInt(p[0],10)||0)*60 + (parseInt(p[1],10)||0); };
-    const windows = (promo && promo.windows && promo.windows.length)
-      ? promo.windows
-      : ((promo && promo.window_start && promo.window_end)
-          ? [{ start: promo.window_start, end: promo.window_end }] : []);
-    const windowText = (promo && (promo.window_label || m.off_peak_window))
-      || windows.map(w => ((w.weekday_label ? w.weekday_label + ' ' : '')
-          + (w.start || '') + '-' + (w.end || ''))).join('、');
     let activeNow = !!m.off_peak_active_now;
-    if(promo && windows.length){
+    if(promo && promo.window_start && promo.window_end){
+      const toMin = s => { const p = String(s).split(':'); return (parseInt(p[0],10)||0)*60 + (parseInt(p[1],10)||0); };
       const nowD = new Date();
       const cur = nowD.getHours() * 60 + nowD.getMinutes();
-      const weekday = nowD.getDay() || 7;
-      const previous = weekday === 1 ? 7 : weekday - 1;
-      activeNow = windows.some(w => {
-        const ws = toMin(w.start), we = toMin(w.end);
-        const days = Array.isArray(w.weekdays) ? w.weekdays.map(Number) : [];
-        const allowed = !days.length || days.indexOf(weekday) >= 0;
-        const prevAllowed = !days.length || days.indexOf(previous) >= 0;
-        if(ws === we) return allowed;
-        if(ws < we) return allowed && cur >= ws && cur < we;
-        return (cur >= ws && allowed) || (cur < we && prevAllowed);
-      });
+      const ws = toMin(promo.window_start), we = toMin(promo.window_end);
+      activeNow = (ws === we) ? true : (ws > we ? (cur >= ws || cur < we) : (cur >= ws && cur < we));
     }
     let credBadge = '-';
     // 判定顺序：官方 promotion（峰谷/低谷高亮）优先 —— is_free 是"含免费权益"
     // 而非 0 价（如 Qwen3.8-Max is_free=true 但价 0.2），绝不能先按免费渲染，
     // 否则会吞掉低谷高亮。0 价只由 valley===0 判定。
     if(promo && valley != null){
-      const winTxt = '谷时段 ' + esc(windowText || '') + ' · ' + esc(promo.badge || '');
+      const winTxt = '谷时段 ' + esc(promo.window_start || '') + '-' + esc(promo.window_end || '') + ' · ' + esc(promo.badge || '');
       const hasDiff = (peak != null && peak !== valley);
       if(activeNow){
         // 低谷时段生效中：整块亮绿高亮 + 呼吸感边框，一眼可辨
@@ -6102,14 +6053,11 @@ function renderAvailableModels(){
               + ' → <b style="color:#26bb82">谷 ' + pf2(valley) + '</b></span>'
             : '<span class="badge s" style="font-weight:600">' + pf2(valley) + '</span>')
           + '<div style="font-size:10px;color:var(--dim);margin-top:2px" title="' + esc(promo.description || '') + '">'
-          + '低谷时段 ' + esc(windowText || '') + ' · ' + esc(promo.badge || '') + '</div>';
+          + '低谷自 ' + esc(promo.window_start || '') + ' 起 · ' + esc(promo.badge || '') + '</div>';
       }
     } else if(valley === 0){
       const was = (orig != null && orig > 0) ? (' <span style="font-size:10px;color:var(--dim);text-decoration:line-through">原 ' + pf2(orig) + '</span>') : '';
       credBadge = '<span class="badge ok" style="background:rgba(38,187,130,.15);color:#26bb82">限时免费 0.00x</span>' + was;
-    } else if(orig != null && valley != null && orig > valley){
-      credBadge = '<span class="badge s" style="font-weight:600">原 ' + pf2(orig)
-        + ' → <b style="color:#26bb82">' + pf2(valley) + '</b></span>';
     } else if(peak != null && valley != null && peak !== valley){
       credBadge = '<span class="badge s">峰 ' + pf2(peak) + ' → 谷 ' + pf2(valley) + '</span>';
     } else if(valley !== null && valley >= 0){
@@ -6186,8 +6134,10 @@ function renderAvailableModels(){
         + '">仅' + (excl === 'intl' ? '国际版' : '国内版') + '</span>'
       : '';
     const idLines = ['<div><b>' + esc(m.id) + '</b>' + exclBadge + '</div>'];
-    if(m.enabled === false){
-      const reason = m.disabled_reason || '需要升级或购买千问官方套餐开放';
+    const enabledOff = m.enabled === false;
+    const reason = m.disabled_reason
+      || (enabledOff ? '需要升级或购买千问官方套餐开放' : '');
+    if(reason && (enabledOff || m.catalog_only || m.available === false)){
       idLines.push('<div style="margin-top:3px"><span class="badge warn" title="' + esc(reason)
         + (m.disabled_message_key ? ' (官方 key: ' + esc(m.disabled_message_key) + ')' : '') + '">'
         + esc(reason) + '</span></div>');
@@ -6195,6 +6145,9 @@ function renderAvailableModels(){
     const subBits = [];
     if(m.upstream_key && m.upstream_key !== m.id){
       subBits.push('<span class="mono" style="font-size:10px">key: ' + esc(m.upstream_key) + '</span>');
+    }
+    if(m.catalog_display_name && m.catalog_display_name !== m.id){
+      subBits.push('<span style="font-size:10px">实时目录名称: ' + esc(m.catalog_display_name) + '</span>');
     }
     if(m.name_local){
       subBits.push('<span style="font-size:10px">官方别名: ' + esc(m.name_local) + '</span>');
@@ -6452,22 +6405,16 @@ function renderGrowthTasks(r){
       let stBadge = '<span class="badge">' + esc(t.status) + '</span>';
       if(t.status === 'claimed'){
         stBadge = '<span class="badge off">已领取</span>';
-      } else if(t.status === 'completed' && (t.reward_text || t.reward_credit || t.reward_energy)){
+      } else if(t.status === 'completed' || t.current >= t.target){
         stBadge = '<span class="badge ok">待领奖</span>';
-      } else if(t.status === 'completed'){
-        stBadge = '<span class="badge ok">已完成</span>';
       } else if(t.status === 'accepted' || t.status === 'in_progress'){
         stBadge = '<span class="badge s">进行中</span>';
       } else if(t.status === 'not_accepted'){
         stBadge = '<span class="badge">未接取</span>';
-        if(!t.ok && (t.state === 'error' || t.summary || t.logs)){
-          stBadge = '<span class="badge bad" title="' + esc(t.summary || (t.logs||[]).join('；')) + '">未完成</span>';
-        }
       }
       const prog = t.accounts_by_state ? '多账号'
-                 : (t.status === 'claimed' ? '已领取'
-                    : (t.status === 'completed' ? (t.reward_text || t.reward_credit || t.reward_energy ? '已达成' : '已完成')
-                       : (t.current + ' / ' + t.target)));
+                 : ((t.status === 'claimed' || t.status === 'completed') ? '已达成'
+                    : (t.current + ' / ' + t.target));
       // 券/兑换码类活动（如奶茶免单卡）用 reward_text 展示；积分/能量走原样式
       const rwd = t.reward_text
         ? ('<b style="color:var(--accent2)">' + esc(t.reward_text) + '</b>')
@@ -7380,17 +7327,51 @@ function teamBadge(a){
     + '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 21h18"/><path d="M5 21V7l7-4 7 4v14"/><path d="M9 21v-6h6v6"/></svg>'
     + '企业' + (a.orgLabel ? (" · " + esc(a.orgLabel)) : "") + '</span>';
 }
-// 今日是否已签到（服务端 public() 的 checkedInToday / lastCheckinDate；
-// checkedInToday 由服务端按 extra.checkin.at 的本地自然日判断，前端不再猜测）
+// 今日是否已签到：以后端 public() 的 checkedInToday（服务端本地日期）为准。
+// 兼容旧后端：无服务端日期标记时，以浏览器本地日判断旧缓存。
+/* BEGIN-CHECKIN-CONTRACT */
+function localDayString(d){
+  d = d || new Date();
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0')
+    + '-' + String(d.getDate()).padStart(2, '0');
+}
+function checkinLegacyDate(value){
+  if(typeof value !== 'string' && typeof value !== 'number') return null;
+  const text = String(value).trim();
+  let stamp;
+  if(/^\d+(?:\.\d+)?$/.test(text)){
+    const epoch = Number(text);
+    stamp = new Date(epoch > 1e11 ? epoch : epoch * 1000);
+  }else{
+    const parts = /^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)(Z|[+-]\d{2}:?\d{2})?)?$/i.exec(text);
+    if(!parts) return null;
+    const day = new Date(parts[1] + 'T00:00:00Z');
+    if(!Number.isFinite(day.getTime()) || day.toISOString().slice(0, 10) !== parts[1]) return null;
+    stamp = new Date(parts[1] + 'T' + (parts[2] || '00:00:00') + (parts[3] || ''));
+  }
+  return Number.isFinite(stamp.getTime()) ? stamp : null;
+}
+function checkinState(a, todayStr, now){
+  const credits = (a && a.credits) || {};
+  const raw = checkinLegacyDate(credits.checkin_at);
+  const date = a && a.lastCheckinDate || (raw ? localDayString(raw) : '');
+  if(a && typeof a.checkedInToday === 'boolean') return {done: a.checkedInToday, date: date};
+  now = now || new Date();
+  const observed = raw || checkinLegacyDate(a && a.lastCheckinDate);
+  return {done: credits.checked_in === true && !!observed && observed <= now
+                && localDayString(observed) === (todayStr || localDayString(now)), date: date};
+}
 function checkinBadge(a){
-  if(a && a.checkedInToday){
+  const state = checkinState(a);
+  if(state.done){
     return '<span class="ck-badge done" title="今日已签到'
-      + (a.lastCheckinDate ? ("（" + esc(a.lastCheckinDate) + "）") : "") + '">'
+      + (state.date ? ("（" + esc(state.date) + "）") : "") + '">'
       + '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg>'
       + '今日已签到</span>';
   }
   return '<span class="ck-badge pending" title="今日尚未签到"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>今日未签到</span>';
 }
+/* END-CHECKIN-CONTRACT */
 
 // 最近一次积分变化：正=进账（签到 +100），负=消耗
 function creditsDeltaChip(a){
@@ -7437,11 +7418,11 @@ function accountRow(a){
   // JWT; treat it as untrusted and keep it to a safe charset.
   const uidAttr = esc(String(a.uid || '').replace(/[^\w.@-]/g, ''));
   const nameAttr = esc(String(a.nickname || '').replace(/["'\\<>]/g, ''));
-  const usage = USAGE_BY_ACCOUNT[a.uidHash || a.uid] || {};
-  const _ckOff = (!a.enabled)
-    ? '<label class="ck-when-off" title="issue #102：禁用只表示不接推理流量，勾上后该账号仍参与每日签到/领福利">'
-      + '<input type="checkbox" ' + (a.checkinWhenDisabled ? 'checked' : '') +
-        ' onchange="setCheckinWhenDisabled(\'' + a.uid + '\', this.checked)">仍签到</label>'
+  const usage = USAGE_BY_ACCOUNT[a.uid] || {};
+  const _ckOff = !a.enabled && a.realm === 'cn'
+    ? '<label class="ck-when-off" title="停用推理后仍参与每日签到">'
+      + '<input type="checkbox" ' + (a.checkinWhenDisabled ? 'checked' : '')
+      + ' data-account="' + esc(a.uidHash || a.uid) + '" onchange="setCheckinWhenDisabled(this)">仍签到</label>'
     : '';
   const state = !a.enabled ? '<span class="badge off">已停用</span>'
               : a.inCooldown ? '<span class="badge warn">冷却 ' + (a.cooldownFor||0) + 's</span>'
@@ -7508,7 +7489,7 @@ function accountRow(a){
     + '<div class="mono" style="color:var(--dim);font-size:11px">' + esc(a.uid.slice(0,8)) + ' · ' + esc(a.source) + ' · 到期 ' + esc(a.expiresIn || '?') + '</div>'
     + (a.machineId ? ('<div class="mono" style="color:var(--dim);font-size:10px;margin-top:2px" title="由账号UID稳定派生的专属设备码，防多号关联风控">设备码: ' + esc(a.machineId.slice(0,14)) + '...</div>') : '')
     + (a.note ? ('<div class="hint" style="margin:3px 0 0" title="备注（issue #69）"><span style="color:var(--accent)">备注</span> ' + esc(a.note) + '</div>') : '')
-    + '<div class="admin-row-group">组：' + esc(a.group || '未分组') + '</div>'
+    + '<div class="admin-row-group">组：' + esc(a.group || '未分组') + ' <button class="sec mini" data-uid="' + uidAttr + '" onclick="adminEditGroup(this.dataset.uid,this)">编辑组</button></div>'
     + err + '</td>'
     + '<td style="text-align:center">' + state + _ckOff + '</td>'
     + '<td style="text-align:center;white-space:nowrap">' + accountGuardBadge(a) + '</td>'
@@ -7558,13 +7539,22 @@ function setAccountSearch(v){
   _acctSearchTimer = setTimeout(renderAccounts, 160);
 }
 
-async function setCheckinWhenDisabled(uid, value){
+async function setCheckinWhenDisabled(input){
+  const uid = input.dataset.account;
+  const value = input.checked;
+  input.disabled = true;
   try{
-    const r = await postJSON("/accounts/checkin-when-disabled", {uid: uid, value: !!value});
-    if(!r.ok){ toast(r.msg || "设置失败", "bad"); renderAccounts(); return; }
-    if(r.accounts){ window.ACCOUNTS = r.accounts; renderAccounts(); }
+    const r = await postJSON("/accounts/checkin-when-disabled", {uid: uid, value: value});
+    if(!r.ok) throw new Error(r.msg || "设置失败");
+    const acc = (window.ACCOUNTS || []).find(a => (a.uidHash || a.uid) === uid);
+    if(acc) acc.checkinWhenDisabled = Boolean(r.checkinWhenDisabled ?? value);
+    if(r.accounts) window.ACCOUNTS = r.accounts;
+    renderAccounts();
     toast(value ? "该账号禁用期间仍会签到" : "该账号禁用期间不再签到", "ok");
-  }catch(e){ toast("设置失败: " + e.message, "bad"); }
+  }catch(e){
+    input.checked = !value;
+    toast("设置失败: " + e.message, "bad");
+  }finally{ input.disabled = false; }
 }
 
 // ---- 账号表排序（issue #111）：点表头升序 → 降序 → 默认（存 localStorage）----
@@ -7609,7 +7599,7 @@ function accountQuota(cred){
 }
 
 function acctSortValue(a, key){
-  const usage = USAGE_BY_ACCOUNT[a.uidHash || a.uid] || {};
+  const usage = USAGE_BY_ACCOUNT[a.uid] || {};
   switch(key){
     case "realm":    return a.realm === "cn" ? 0 : 1;
     case "name":     return String(a.nickname || a.uid || "").trim();
@@ -7725,7 +7715,7 @@ async function loadAccounts(){
     const [acct, byAcct] = await Promise.all([getJSON('/accounts?realm=all'), getJSON('/usage/by-account')]);
     window.ACCOUNTS = acct.accounts || [];
     USAGE_BY_ACCOUNT = {};
-    (byAcct.accounts || []).forEach(a => { USAGE_BY_ACCOUNT[a.account_hash || a.account] = a; });
+    (byAcct.accounts || []).forEach(a => { USAGE_BY_ACCOUNT[a.account] = a; });
     renderAccounts();
     adminSyncGroups(); adminRenderOverview();
     updateUI();
@@ -8195,141 +8185,6 @@ function renderImportResult(summary){
 }
 
 /* ---------------- 本机凭证两步扫描导入（官方 App + CLI，双区） ---------------- */
-/* ---------------- 上传登录凭证导入（storage.json / 账号文档） ---------------- */
-var UPLOAD_CREDENTIAL = null;
-var UPLOAD_CREDENTIAL_FILENAME = 'storage.json';
-
-function openUploadCredential(){
-  const m = document.getElementById('uploadCredentialModal');
-  const paste = document.getElementById('uploadCredentialPaste');
-  const body = document.getElementById('uploadCredentialBody');
-  const btn = document.getElementById('btnUploadCredentialCommit');
-  if(paste) paste.value = '';
-  if(body) body.innerHTML = '<p class="hint">尚未选择文件或粘贴内容。</p>';
-  if(btn) btn.disabled = true;
-  UPLOAD_CREDENTIAL = null;
-  UPLOAD_CREDENTIAL_FILENAME = 'storage.json';
-  if(m) m.classList.add('show');
-}
-
-function closeUploadCredential(){
-  const m = document.getElementById('uploadCredentialModal');
-  if(m) m.classList.remove('show');
-  UPLOAD_CREDENTIAL = null;
-}
-
-function pickUploadCredential(){
-  const picker = document.createElement('input');
-  picker.type = 'file';
-  picker.accept = '.json,application/json';
-  picker.onchange = () => {
-    const f = picker.files && picker.files[0];
-    if(!f) return;
-    UPLOAD_CREDENTIAL_FILENAME = f.name || 'storage.json';
-    f.text().then(text => {
-      const body = document.getElementById('uploadCredentialBody');
-      try{
-        const doc = JSON.parse(text);
-        previewUploadCredential(doc);
-      }catch(e){
-        if(body) body.innerHTML = '<p class="hint" style="color:var(--warn)">文件不是合法 JSON: ' + esc(e.message) + '</p>';
-      }
-    });
-  };
-  picker.click();
-}
-
-async function parseUploadCredential(btn){
-  const paste = document.getElementById('uploadCredentialPaste');
-  const text = (paste && paste.value || '').trim();
-  if(!text){ toast('先选择文件或粘贴 storage.json 内容', 'warn'); return; }
-  if(btn){ btn.disabled = true; btn.textContent = '解析中...'; }
-  try{
-    const doc = JSON.parse(text);
-    await previewUploadCredential(doc);
-  }catch(e){
-    const body = document.getElementById('uploadCredentialBody');
-    if(body) body.innerHTML = '<p class="hint" style="color:var(--warn)">内容不是合法 JSON: ' + esc(e.message) + '</p>';
-  }finally{
-    if(btn){ btn.disabled = false; btn.textContent = '解析并预览'; }
-  }
-}
-
-async function previewUploadCredential(doc){
-  const body = document.getElementById('uploadCredentialBody');
-  const btn = document.getElementById('btnUploadCredentialCommit');
-  if(body) body.innerHTML = '<p class="hint">正在解析上传的登录凭证…</p>';
-  if(btn) btn.disabled = true;
-  try{
-    const r = await postJSON('/accounts/import/upload', {
-      data: doc, filename: UPLOAD_CREDENTIAL_FILENAME
-    });
-    const result = r.result || r || {};
-    const rows = result.accounts || [];
-    UPLOAD_CREDENTIAL = {doc: doc, filename: UPLOAD_CREDENTIAL_FILENAME};
-    if(!rows.length){
-      const msg = (result.errors || []).join('；') || (r.error && r.error.message) || '未解析出可导入的账号';
-      if(body) body.innerHTML = '<p class="hint" style="color:var(--warn)">' + esc(msg) + '</p>';
-      return;
-    }
-    renderUploadCredentialPreview(rows);
-    if(btn) btn.disabled = false;
-  }catch(e){
-    if(body) body.innerHTML = '<p class="hint" style="color:var(--warn)">解析失败: ' + esc(formatApiError(e, '解析失败')) + '</p>';
-  }
-}
-
-function renderUploadCredentialPreview(rows){
-  const body = document.getElementById('uploadCredentialBody');
-  if(!body) return;
-  const already = new Set((window.ACCOUNTS || []).map(a => a.uidTail || ''));
-  let html = '<div style="margin:8px 0 6px;font-size:12px;font-weight:600">检测到 '
-    + rows.length + ' 个账号</div><table><thead><tr><th>账号</th><th>区域 / 域名</th><th>有效期</th><th></th></tr></thead><tbody>';
-  rows.forEach(d => {
-    const dup = already.has(d.uidTail || '');
-    html += '<tr>'
-      + '<td><b>' + esc(d.nickname || (d.uid||'').slice(0,8) || '账号') + '</b>'
-      + '<div class="mono" style="font-size:11px;color:var(--dim)">' + esc((d.uid||'').slice(0,8)) + ' · ' + esc(UPLOAD_CREDENTIAL_FILENAME) + '</div></td>'
-      + '<td class="mono" style="font-size:11px">' + esc(d.realm === 'cn' ? '国内版' : '国际版') + ' · ' + esc(d.domain || '-') + '</td>'
-      + '<td>' + esc(d.expiresIn || '未知') + '</td>'
-      + '<td style="text-align:right">' + (dup ? '<span class="badge off">已导入</span>' : '<span class="badge ok">待导入</span>') + '</td>'
-      + '</tr>';
-  });
-  html += '</tbody></table><p class="hint" style="margin-top:8px">确认后仅导入上述账号；同 UID 默认更新（勾选覆盖时替换现有凭证）。</p>';
-  body.innerHTML = html;
-}
-
-async function commitUploadCredential(btn){
-  if(!UPLOAD_CREDENTIAL) return;
-  const ow = document.getElementById('uploadOverwrite');
-  const overwrite = !!(ow && ow.checked);
-  if(btn){ btn.disabled = true; btn.textContent = '导入中...'; }
-  try{
-    const r = await postJSON('/accounts/import/upload', {
-      data: UPLOAD_CREDENTIAL.doc,
-      filename: UPLOAD_CREDENTIAL.filename,
-      confirm: true,
-      overwrite: overwrite
-    });
-    const result = r.result || r || {};
-    const imported = result.accounts || [];
-    const count = imported.length || (typeof result.imported === 'number' ? result.imported : 0);
-    const errors = result.errors || [];
-    if(!count){
-      const msg = errors.map(x => formatApiError(x, '导入失败')).join('；') || '服务端未返回已导入账号';
-      toast('导入失败: ' + msg, 'bad');
-      return;
-    }
-    toast(count > 1 ? ('已导入 ' + count + ' 个账号') : ('已导入 ' + esc(imported[0] && (imported[0].nickname || (imported[0].uid||'').slice(0,8))) + ' 到 ' + (imported[0] && imported[0].realm === 'cn' ? '国内版' : '国际版')));
-    closeUploadCredential();
-    try { await loadAccounts(); } catch(e){ console.warn('上传导入后刷新账号列表失败:', e); }
-    try { await refresh(); } catch(e){ console.warn('上传导入后刷新面板失败:', e); }
-  }catch(e){
-    toast('导入失败: ' + formatApiError(e, '导入失败'), 'bad');
-    if(btn){ btn.disabled = false; btn.textContent = '确认导入'; }
-  }
-}
-
 async function scanDesktop(btn){
   if(btn){ btn.disabled = true; btn.textContent = '扫描中...'; }
   openDesktopScan();

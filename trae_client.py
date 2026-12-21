@@ -52,7 +52,8 @@ import trae_fingerprint
 __all__ = [
     "REALMS", "UpstreamError", "auth_headers", "build_chat_body", "open_chat",
     "iter_events", "collect", "chat_once", "refresh_account", "ensure_token",
-    "is_expired", "fetch_model_list", "fetch_remote_models", "fetch_usage", "fetch_entitlement", "checkin_status", "claim_checkin",
+    "is_expired", "fetch_model_list", "fetch_remote_models", "fetch_usage",
+    "fetch_entitlement", "checkin_status", "claim_checkin",
     "import_desktop_accounts", "appdata_dir", "user_home",
     "desktop_storage_candidates", "desktop_storage_paths",
     "temp_token_candidates", "decrypt_icube_blob", "decode_auth_blob",
@@ -147,6 +148,9 @@ ERROR_HINTS = {
 }
 
 DEFAULT_TIMEOUT = 300
+
+#: 官方目录接口按 function 分组返回；这里默认取 chat 面三组（与快照口径一致）。
+REMOTE_MODEL_FUNCTIONS = ("chat_v3", "builder_v3", "builder")
 
 
 # ---------------------------------------------------------------------------
@@ -475,7 +479,7 @@ ERROR_KIND_HINTS = {
 }
 _AUTH_CODES = {1001, 401, 403}
 _PARAM_CODES = {4001, 400}
-_RISK_CODES = {4015, 4019, 9074}
+_RISK_CODES = {4015, 4019}
 _MODEL_CODES = {4023, 3003}
 _RATE_CODES = {429}
 _NETWORK_CODES = {"network", "timeout", "idle_timeout", "connection", "bad_json",
@@ -511,7 +515,7 @@ def classify_error(exc_or_code):
     约定（与 PROTOCOL 第六节错误码表一致）：
       1001 -> auth（先刷新/换号，不原地重试）
       4001 -> param（改请求）
-      4015/4019/9074 -> risk（冷却 + 换号，不可立即重试）
+      4015/4019 -> risk（冷却 + 换号，不可立即重试）
       4023/3003 -> model（换模型）
       429 -> rate（退避可重试）
       5xx / 网络类 -> network（退避可重试）
@@ -1280,78 +1284,119 @@ def fetch_model_list(account, realm=None, type="chat"):
     return [m for m in models if isinstance(m, dict)]
 
 
-REMOTE_MODEL_FUNCTIONS = ("chat_v3", "builder_v3", "builder")
+def _model_functions(functions=None):
+    """把 functions 参数归一成非空字符串列表（去重保序）。"""
+    if functions is None:
+        return list(REMOTE_MODEL_FUNCTIONS)
+    if isinstance(functions, str):
+        raw = [part.strip() for part in functions.split(",")]
+    elif isinstance(functions, (list, tuple, set)):
+        raw = [str(part).strip() for part in functions]
+    else:
+        raise UpstreamError("param", "functions 必须是字符串或列表", 400)
+    out = []
+    for item in raw:
+        if item and item not in out:
+            out.append(item)
+    return out or list(REMOTE_MODEL_FUNCTIONS)
 
 
-class _NoCatalogRedirect(urllib.request.HTTPRedirectHandler):
+class _CatalogNoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
+        return None  # Never send the authenticated request to a Location target.
 
 
-def fetch_remote_models(account, realm=None, timeout=15):
-    """Fetch Trae's official UI model directory for panel diagnostics only."""
-    account = _as_mapping(account)
-    realm = normalize_realm(realm or realm_of(account))
-    query = urllib.parse.urlencode({"functions": ",".join(REMOTE_MODEL_FUNCTIONS)})
-    cfg = REALMS[realm]
-    origins = (cfg["core"],) + tuple(cfg.get("core_fallbacks") or ())
-    proxy = account.get("proxy") or account.get("egress") or None
+def _open_catalog(req, timeout, proxy=None):
     proxies = {"http": proxy, "https": proxy} if proxy else _proxy_map()
     opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies),
-                                         _NoCatalogRedirect())
+                                         _CatalogNoRedirect())
+    return opener.open(req, timeout=timeout)
+
+
+# Catalog authentication is confined to exact HTTPS origins, not account overrides.
+_REMOTE_CATALOG_ORIGINS = {
+    "cn": ("https://trae-api-cn.mchost.guru",),
+    "intl": ("https://core-normal.traeapi.us", "https://core-normal.trae.ai",
+             "https://coresg-normal.trae.ai"),
+}
+_CATALOG_BODY_LIMIT = 2 * 1024 * 1024
+
+
+def _parse_remote_models(raw, funcs):
+    try:
+        if len(raw) > _CATALOG_BODY_LIMIT:
+            raise ValueError("catalog body too large")
+        doc = json.loads(raw)
+        if not isinstance(doc, dict) or doc.get("code") not in (0, None):
+            raise ValueError("invalid response envelope")
+        groups = doc["data"]["list"]
+        if not isinstance(groups, list):
+            raise ValueError("invalid group list")
+        by_function = {}
+        for group in groups:
+            function, models = group["function"], group["models"]
+            if function not in funcs or function in by_function or not isinstance(models, list):
+                raise ValueError("invalid catalog group")
+            by_function[function] = models
+        merged = {}
+        for function in funcs:  # Requested priority, regardless of server order.
+            for model in by_function.get(function, []):
+                name = model["name"]
+                if not isinstance(name, str) or not name.strip():
+                    raise ValueError("invalid catalog model name")
+                name = name.strip()
+                if name not in merged:
+                    merged[name] = dict(model, name=name, functions=[],
+                                        chat_function=function)
+                if function not in merged[name]["functions"]:
+                    merged[name]["functions"].append(function)
+        if merged:
+            return list(merged.values())
+        raise ValueError("empty catalog")
+    except (KeyError, TypeError, ValueError) as exc:
+        # Upstream may echo credentials or account metadata in error bodies.
+        raise UpstreamError("bad_catalog", "invalid or empty model catalog", None) from exc
+
+
+def fetch_remote_models(account, realm=None, functions=None, timeout=15):
+    """Fetch the account's advisory UI catalog, without redirects or host overrides."""
+    account = _as_mapping(account)
+    account_realm = realm_of(account)
+    realm = normalize_realm(realm) if realm is not None else account_realm
+    if realm != account_realm:
+        raise UpstreamError("catalog_realm", "account catalog realm mismatch", None)
+    funcs = _model_functions(functions)
+    query = urllib.parse.urlencode({"functions": ",".join(funcs)})
+    proxy = account.get("proxy") or account.get("egress") or None
     headers = auth_headers(account, realm)
-    payload = None
-    last_status = None
-    for origin in origins:
+    last = None
+    deadline = time.monotonic() + timeout
+    for origin in _REMOTE_CATALOG_ORIGINS[realm]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
         req = urllib.request.Request(origin + PATH_REMOTE_MODELS + "?" + query,
                                      headers=headers, method="GET")
         try:
-            with opener.open(req, timeout=timeout) as response:
-                raw = response.read(2 * 1024 * 1024 + 1)
-            if len(raw) > 2 * 1024 * 1024:
-                raise UpstreamError("bad_catalog", "official model catalog too large", None)
-            payload = json.loads(_decode(raw))
-            break
+            with _open_catalog(req, min(remaining, 5), proxy=proxy) as resp:
+                status = getattr(resp, "status", 200)
+                if status != 200:
+                    raise UpstreamError("catalog_http", "unexpected catalog status", status)
+                raw = resp.read(_CATALOG_BODY_LIMIT + 1)
+            return _parse_remote_models(raw, funcs)
         except urllib.error.HTTPError as exc:
-            last_status = exc.code
+            status = exc.code
             exc.close()
-            if exc.code not in (404, 405):
-                raise UpstreamError("catalog_http", "official model catalog rejected",
-                                    exc.code) from None
-        except (urllib.error.URLError, socket.timeout, TimeoutError,
-                ConnectionError, OSError, ValueError) as exc:
-            if isinstance(exc, UpstreamError):
+            if status not in (404, 405):
+                raise UpstreamError("catalog_http", "catalog request rejected", status) from None
+            last = UpstreamError("catalog_http", "catalog route not found", status)
+        except UpstreamError as exc:
+            if exc.code != "bad_catalog":
                 raise
-            continue
-    if payload is None:
-        raise UpstreamError("catalog_unavailable", "official model catalog unavailable",
-                            last_status)
-    if not isinstance(payload, dict) or payload.get("code") not in (0, None):
-        raise UpstreamError("bad_catalog", "official model catalog rejected", None)
-    data = payload.get("data")
-    groups = data.get("list") if isinstance(data, dict) else None
-    if not isinstance(groups, list):
-        raise UpstreamError("bad_catalog", "official model catalog invalid", None)
-    by_name = {}
-    ordered_groups = {name: [] for name in REMOTE_MODEL_FUNCTIONS}
-    for group in groups:
-        if not isinstance(group, dict) or group.get("function") not in REMOTE_MODEL_FUNCTIONS:
-            continue
-        ordered_groups[group["function"]].append(group.get("models") or ())
-    for function in REMOTE_MODEL_FUNCTIONS:
-        for models in ordered_groups[function]:
-            for model in models:
-                if not isinstance(model, dict):
-                    continue
-                name = str(model.get("name") or "").strip()
-                if not name:
-                    continue
-                row = by_name.setdefault(name, dict(model, name=name, functions=[]))
-                if function not in row["functions"]:
-                    row["functions"].append(function)
-    if not by_name:
-        raise UpstreamError("bad_catalog", "official model catalog empty", None)
-    return list(by_name.values())
+            last = exc
+        except OSError:
+            last = UpstreamError("catalog_connection", "catalog connection failed", None)
+    raise last or UpstreamError("catalog_connection", "no catalog route", None)
 
 
 def fetch_usage(account, realm=None, timeout=45):
@@ -1430,64 +1475,35 @@ def claim_checkin(account, realm=None, timeout=30):
        "credits": int, "earned_credit": int, "message": str, "raw": {...}}
 
     幂等：已签到直接返回 already=True，不重复领取；领取后再查一次状态，
-    用 credits 差额计算真实到账。成功判据以 claim 的 code==0 为准
-    （实测 status 的 checked_in 在部分账号上恒为 false，用它否定已成功的
-    claim 会把「签到成功」误判成「签到未生效」）；status 查询失败也不否定
-    claim 已成功，差额按 0 处理。
+    用 credits 差额计算真实到账，绝不把「接口 200」当成「已到账」。
     """
     account = _as_mapping(account)
     realm = normalize_realm(realm or realm_of(account))
+    observed_at = time.time()
     before = checkin_status(account, realm, timeout=timeout)
-    if before.get("checked_in"):
+    if before.get("checked_in") is True:
         return {"ok": True, "checked_in": True, "already": True,
                 "credits": int(before.get("credits") or 0),
-                "earned_credit": 0,
-                "error_kind": None, "retryable": False,
+                "earned_credit": 0, "observed_at": observed_at,
                 "message": "今日已签到（积分 %s）" % int(before.get("credits") or 0),
                 "raw": before}
     body = {"req_source": _checkin_req_source(realm)}
     raw = request_json(account, realm, PATH_CHECKIN_CLAIM, body, base="ug",
                        timeout=timeout)
-    # The upstream has returned both numeric and string zero codes. Some
-    # accepted responses omit code entirely and only contain message=success.
-    # Do not use the follow-up status.checked_in field as the success signal:
-    # it is stale/false for a subset of otherwise accepted claims.
-    raw_code = raw.get("code") if isinstance(raw, dict) else object()
-    raw_message = str((raw or {}).get("message") or "").strip().lower() \
-        if isinstance(raw, dict) else ""
-    raw_ok = (raw_code is None or raw_code == 0 or raw_code == "0"
-              or raw_message == "success")
-    after = {}
-    try:
-        after = checkin_status(account, realm, timeout=timeout)
-    except Exception:
-        after = {}
-    after_credits = int(after.get("credits") or 0) or int(before.get("credits") or 0)
-    earned = max(0, after_credits - int(before.get("credits") or 0))
-    ok = bool(raw_ok)
-    error = {"kind": None, "retryable": False} if ok else classify_error(
-        raw if isinstance(raw, dict) else {"message": str(raw or "")})
-    claim_message = str((raw or {}).get("message") or "").strip() \
-        if isinstance(raw, dict) else ""
-    if ok:
-        message = "签到成功（积分 %s）" % after_credits
-    else:
-        # A successful status probe often says "success" even when the claim
-        # was rejected. Never surface that as the claim failure reason.
-        detail = claim_message if claim_message and claim_message.lower() != "success" else ""
-        if error.get("kind") == "risk" and str(raw_code).strip() == "9074":
-            detail = "上游风控限制（9074）"
-        if not detail and isinstance(raw, dict) and raw.get("code") is not None:
-            detail = "领取接口 code=%s" % str(raw.get("code"))[:40]
-        if not detail:
-            detail = "领取接口未返回成功响应"
-        message = "签到领取失败：%s" % detail
-    return {"ok": ok, "checked_in": bool(after.get("checked_in") or ok),
+    observed_at = time.time()
+    after = checkin_status(account, realm, timeout=timeout)
+    before_credits = int(before.get("credits") or 0)
+    after_credits = int(after.get("credits") or 0)
+    earned = max(0, after_credits - before_credits)
+    checked = after.get("checked_in")
+    ok = checked is True and (not isinstance(raw, dict) or raw.get("code") in (0, None))
+    return {"ok": ok, "checked_in": checked if isinstance(checked, bool) else None,
+            "observed_at": observed_at,
             "already": False, "credits": after_credits,
             "earned_credit": earned,
-            "error_kind": error.get("kind"),
-            "retryable": bool(error.get("retryable")),
-            "message": message,
+            "message": (("签到成功（积分 %s）" % after_credits) if ok
+                        else (after.get("message") or (raw or {}).get("message")
+                              or "签到未生效")),
             "raw": {"claim": raw, "status": after}}
 
 

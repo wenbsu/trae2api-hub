@@ -144,41 +144,66 @@ def _now():
 
 
 def _checkin_timestamp(value):
-    """Parse check-in timestamps; legacy naive ISO values use server local time."""
+    """Parse check-in observations; legacy naive timestamps are server-local."""
     if value is None or isinstance(value, bool):
         return None
+    text = str(value).strip()
     try:
-        if isinstance(value, (int, float)) or re.fullmatch(r"\d+(?:\.\d+)?", str(value).strip()):
-            number = float(value)
-            return number / 1000.0 if number > 1e11 else number
-        text = str(value).strip()
-        if text.endswith(("Z", "z")):
-            text = text[:-1] + "+00:00"
-        return datetime.datetime.fromisoformat(text).timestamp()
+        if isinstance(value, (int, float)) or re.fullmatch(r"\d+(?:\.\d+)?", text):
+            timestamp = float(value)
+            if timestamp > 1e11:
+                timestamp /= 1000.0
+        else:
+            if text.endswith(("Z", "z")):
+                text = text[:-1] + "+00:00"
+            timestamp = datetime.datetime.fromisoformat(text).timestamp()
+        # Validate against platform datetime bounds as well as NaN/Infinity.
+        datetime.datetime.fromtimestamp(timestamp)
+        return timestamp
     except (TypeError, ValueError, OverflowError, OSError):
         return None
 
 
 def _checkin_cache(account):
-    value = (getattr(account, "extra", {}) or {}).get("checkin")
-    return value if isinstance(value, dict) else {}
+    checkin = (getattr(account, "extra", {}) or {}).get("checkin")
+    return checkin if isinstance(checkin, dict) else {}
+
+
+def _checkin_observed_at(checkin):
+    return _checkin_timestamp(checkin.get("observed_at", checkin.get("at")
+                                        or checkin.get("checkin_at")))
+
+
+def _checkin_state(account, now):
+    """Only a non-future observation from the current server-local day counts."""
+    checkin = _checkin_cache(account)
+    observed = _checkin_observed_at(checkin)
+    checked = checkin.get("checked_in") is True
+    day = datetime.date.fromtimestamp(now)
+    today = (checked and observed is not None and observed <= now
+             and datetime.date.fromtimestamp(observed) == day)
+    last = _checkin_timestamp(checkin.get("last_checked_at"))
+    confirmed = [ts for ts in (last, observed if checked else None)
+                 if ts is not None and ts <= now]
+    return {"date": datetime.date.fromtimestamp(max(confirmed)).isoformat()
+                    if confirmed else "", "today": today}
 
 
 def update_checkin_cache(account, result, observed_at, persist=True):
-    """Merge a timestamped status observation without overwriting newer state."""
+    """Merge an explicit status observation and retain the last confirmed check-in."""
     checked = result.get("checked_in")
     if not isinstance(checked, bool):
         return
     with getattr(account, "_lock", None) or contextlib.nullcontext():
         previous = _checkin_cache(account)
-        previous_at = _checkin_timestamp(previous.get("observed_at", previous.get("at")))
+        previous_at = _checkin_observed_at(previous)
         now = _now()
-        if previous_at is not None and previous_at > observed_at and previous_at <= now:
-            return
+        if previous_at is not None and observed_at < previous_at <= now:
+            return  # A slower request must not overwrite a newer observation.
         last = _checkin_timestamp(previous.get("last_checked_at"))
-        if previous.get("checked_in") is True and previous_at is not None \
-                and previous_at <= now and (last is None or previous_at > last):
-            last = previous_at
+        if previous.get("checked_in") is True and previous_at is not None:
+            if previous_at <= now and (last is None or last > now or previous_at > last):
+                last = previous_at
         if checked:
             last = observed_at
         elif last is not None and last > now:
@@ -194,19 +219,6 @@ def update_checkin_cache(account, result, observed_at, persist=True):
         save = getattr(account, "save", None)
         if persist and callable(save):
             save()
-
-
-def _checkin_state(account, now):
-    checkin = _checkin_cache(account)
-    observed = _checkin_timestamp(checkin.get("observed_at", checkin.get("at")))
-    checked = checkin.get("checked_in") is True
-    today = (checked and observed is not None and observed <= now
-             and time.localtime(observed)[:3] == time.localtime(now)[:3])
-    last = _checkin_timestamp(checkin.get("last_checked_at"))
-    confirmed = [ts for ts in (last, observed if checked else None)
-                 if ts is not None and ts <= now]
-    day = time.strftime("%Y-%m-%d", time.localtime(max(confirmed))) if confirmed else ""
-    return {"today": bool(today), "date": day}
 
 
 def normalize_epoch(value):
@@ -953,124 +965,6 @@ def import_desktop_accounts(client=None, realms=None, path=None, paths=None):
         raise AccountError(error)
     return rows
 
-
-def upload_credential_document(data, filename=""):
-    """把用户上传的 Desktop 凭证 JSON 规整成 storage.json 形态，再走同一解密链路。
-
-    - data 是请求体里解析出的 dict/list（看板读 `storage.json` 后原样上传）。
-    - 顶层是 `storage.json`：取 `iCubeAuthInfo://icube.cloudide` 条目解密；
-      顶层是账号文档（本网关导出 / 账号数组）时回退到普通凭证导入。
-    - filename 仅用于错误提示，不做路径解析。
-    """
-    if isinstance(data, dict):
-        blob = data.get("iCubeAuthInfo://icube.cloudide")
-        if isinstance(blob, str) and blob.strip():
-            return {"iCubeAuthInfo://icube.cloudide": blob}
-        if isinstance(blob, dict) and blob.get("token"):
-            return {"iCubeAuthInfo://icube.cloudide": blob}
-        # 不是 storage.json 形态（可能是本网关导出文档 / 单个账号对象）
-        return data
-    return data
-
-
-def _upload_rows_from_blob(data, filename=""):
-    """上传内容 -> 账号行列表。storage.json 形态走 Desktop 解密；其余走普通导入。"""
-    doc = upload_credential_document(data, filename=filename)
-    if not isinstance(doc, dict):
-        return [], "上传内容必须是 JSON 对象（storage.json / 账号文档）"
-    storage_key = doc.get("iCubeAuthInfo://icube.cloudide")
-    if storage_key is not None:
-        client = _load_client()
-        if client is None:
-            return [], "trae_client 不可用，无法解密 Desktop 凭证"
-        parse = getattr(client, "decrypt_icube_blob", None)
-        if not callable(parse):
-            return [], "trae_client 未提供 decrypt_icube_blob()"
-        try:
-            body = parse(storage_key) if isinstance(storage_key, str) else storage_key
-        except Exception as exc:
-            return [], "iCubeAuthInfo 解密失败：%s" % exc
-        if not isinstance(body, dict):
-            return [], "iCubeAuthInfo 正文不是对象"
-        try:
-            ensure_personal_account(body)
-        except Exception as exc:
-            return [], str(exc)
-        row = dict(body)
-        if str(row.get("realm") or "").strip().lower() not in REALMS:
-            row["realm"] = detect_realm(
-                row.get("host") or row.get("domain"),
-                row.get("userRegion") or row.get("user_region"),
-                (row.get("account") or {}).get("storeRegion")
-                if isinstance(row.get("account"), dict) else "")
-        row.setdefault("tokenSource", "upload-storage")
-        row.setdefault("source", "upload:%s" % (filename or "storage.json"))
-        return [row], ""
-    rows, error = _coerce_account_rows(doc)
-    return rows, error
-
-
-def upload_import_credential(data, filename="", preview_only=True,
-                             overwrite=False, realms=None, client=None):
-    """上传登录凭证 -> 脱敏预览 / 真正入库（网关 /accounts/import/upload 入口）。
-
-    返回与 import_desktop 相同的 dict 契约：found / preview / path / accounts /
-    errors / error / imported / updated / skipped。
-    - preview_only=True 只返回脱敏预览，不写盘。
-    - filename 只用于来源标记与错误提示。
-    """
-    pool = _ACTIVE_POOL
-    if pool is None:
-        pool = AccountPool()
-        pool.load()
-    rows, problem = _upload_rows_from_blob(data, filename=filename)
-    result = {"found": len(rows), "preview": bool(preview_only),
-              "path": "upload", "accounts": [], "errors": [],
-              "error": problem, "imported": 0, "updated": 0, "skipped": 0}
-    if problem:
-        result["errors"] = [problem]
-        return result
-    wanted = {str(r).lower() for r in (realms or ()) if r} or None
-    staged = []
-    for index, row in enumerate(rows, start=1):
-        realm = str(row.get("realm") or "").strip().lower()
-        if wanted and realm not in wanted:
-            continue
-        try:
-            account = Account.from_desktop(row, directory=pool.dir)
-            account.uid = _safe_uid(account.uid)
-        except Exception as exc:
-            result["errors"].append("#%d: %s" % (index, exc))
-            continue
-        staged.append(account)
-    result["accounts"] = [a.public() for a in staged]
-    if preview_only:
-        return result
-    imported = updated = 0
-    for account in staged:
-        existing = pool.get(account.uid)
-        if existing is not None:
-            if not overwrite:
-                continue
-            account.added_at = existing.added_at
-            account.usage = existing.usage or account.usage
-            account.entitlement = existing.entitlement or account.entitlement
-            account.enabled = existing.enabled
-            account.weight = existing.weight
-            account.disabled_models = existing.disabled_models
-            pool.accounts[pool.accounts.index(existing)] = account
-            account.save(pool.dir)
-            updated += 1
-        else:
-            pool.add(account)
-            imported += 1
-    result.update({"imported": imported, "updated": updated,
-                   "skipped": max(0, len(staged) - imported - updated)})
-    pool.log("上传凭证导入完成：新增 %d，更新 %d（%s）"
-             % (imported, updated, filename or "storage.json"))
-    return result
-
-
 # ---------------------------------------------------------------------------
 # Account
 # ---------------------------------------------------------------------------
@@ -1160,6 +1054,8 @@ class Account(object):
         self.account = dict(profile)
 
         self.enabled = _truthy(data.get("enabled"), True)
+        self.checkin_when_disabled = _truthy(_first_present(
+            data, "checkin_when_disabled", "checkinWhenDisabled"))
         disabled = data.get("disabled_models", data.get("disabledModels"))
         self.disabled_models = [str(m) for m in (disabled or []) if str(m).strip()]
         try:
@@ -1170,7 +1066,6 @@ class Account(object):
             self.weight = 1.0
 
         self.source = str(data.get("source") or "desktop")
-        self.group = str(data.get("group") or "")
         self.added_at = normalize_epoch(data.get("added_at") or data.get("addedAt")) \
             or int(_now())
         self.updated_at = normalize_epoch(data.get("updated_at")) or self.added_at
@@ -1217,12 +1112,12 @@ class Account(object):
             "user_region": self.user_region,
             "account": self.account,
             "enabled": bool(self.enabled),
+            "checkin_when_disabled": bool(self.checkin_when_disabled),
             "disabled_models": list(self.disabled_models),
             "weight": self.weight,
             "proxy": self.proxy_own,
             "last_error": self.last_error,
             "source": self.source,
-            "group": self.group,
             "added_at": self.added_at,
             "updated_at": self.updated_at,
             "last_ok_at": self.last_ok_at,
@@ -1312,7 +1207,7 @@ class Account(object):
     # -- 网关兼容视图 ----------------------------------------------------
     @property
     def nickname(self):
-        """展示名（只读，完整返回）：account.username > account.email > uid…后4位。"""
+        """展示名（只读）：account.username > account.email > uid…后4位。"""
         profile = self.account or {}
         for key in ("username", "name", "displayName"):
             value = str(profile.get(key) or "").strip()
@@ -1834,15 +1729,15 @@ class Account(object):
         remain = max(0, limit - consumed)
         if isinstance(remain, float):
             remain = round(remain, 2)
-        checkin = (getattr(account, "extra", {}) or {}).get("checkin") or {}
+        checkin = _checkin_cache(account)
         try:
             credits = int(checkin.get("credits") or 0)
         except (TypeError, ValueError):
             credits = 0
         return {
             "checkin": credits,
-            "checkin_at": checkin.get("at") or "",
-            "checked_in": bool(checkin.get("checked_in")),
+            "checkin_at": checkin.get("at") or checkin.get("checkin_at") or "",
+            "checked_in": checkin.get("checked_in") is True,
             "plan": str(pack.get("display_desc") or ""),
             "remain": remain,
             "limit": limit,
@@ -1880,8 +1775,6 @@ class Account(object):
         refresh_info = redact_token(self.refresh_token)
         profile = self.account or {}
         checkin_state = _checkin_state(self, now)
-        checkin = _checkin_cache(self)
-        checkin_at = str(checkin.get("at") or checkin.get("checkin_at") or "")
         return {
             # uid 只露后 4 位；uidHash 供接口定位，不可逆
             "uid": mask_uid(self.uid),
@@ -1894,6 +1787,7 @@ class Account(object):
             "proxyConfigured": bool(self.proxy),
             "proxySource": self.proxy_source,
             "enabled": bool(self.enabled),
+            "checkinWhenDisabled": bool(self.checkin_when_disabled),
             "status": self.status(now=now),
             "weight": self.weight,
             "disabledModels": list(self.disabled_models),
@@ -1908,7 +1802,7 @@ class Account(object):
                                  if self.refresh_expired_at else None),
             "userRegion": dict(self.user_region),
             "account": {
-                "username": str(profile.get("username") or ""),
+                "username": mask_name(profile.get("username")),
                 "email": mask_email(profile.get("email")),
                 "avatar_url": str(profile.get("avatar_url") or ""),
                 "scope": profile.get("scope"),
@@ -1926,15 +1820,13 @@ class Account(object):
             "fails": int(self.fails),
             "inflight": int(self.inflight),
             "source": self.source,
-            "group": self.group,
             "addedAt": self.added_at,
             "updatedAt": self.updated_at,
-            "checkedInToday": checkin_state["today"],
-            "lastCheckinDate": checkin_state["date"],
-            "nickname": self.nickname,
             "usage": self.usage,
             "entitlement": self.entitlement,
             "credits": self._credit_view(self),
+            "checkedInToday": checkin_state["today"],
+            "lastCheckinDate": checkin_state["date"],
             "intlQuota": (self.extra or {}).get("intl_quota"),
             "intlQuotaState": self._intl_quota_state(
                 (self.extra or {}).get("intl_quota")),
