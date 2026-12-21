@@ -134,9 +134,11 @@ class Scheduler(object):
             self.checkin_pacing = trae_tasks.make_pacing("checkin")
             self.checkin_pacing["source"] = "scheduler_env"
         elif (isinstance(persisted_pacing, dict)
-              and float(persisted_pacing.get("interval") or 0) == 45.0
-              and float(persisted_pacing.get("jitter") or 0) == 75.0):
-            # 迁移旧默认值；保留用户显式配置过的其他节流参数。
+              and ((float(persisted_pacing.get("interval") or 0) == 45.0
+                    and float(persisted_pacing.get("jitter") or 0) == 75.0)
+                   or (float(persisted_pacing.get("interval") or 0) == 30 * 60.0
+                       and float(persisted_pacing.get("jitter") or 0) == 0.0))):
+            # 迁移历史默认值；保留用户显式配置过的其他节流参数。
             self.checkin_pacing = trae_tasks.make_pacing("checkin")
             self.checkin_pacing["source"] = "scheduler_default_migrated"
         elif isinstance(persisted_pacing, dict):

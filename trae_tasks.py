@@ -12,7 +12,7 @@ Trae 没有 Qoder 那种「每日签到领积分」的任务体系；当前维�
   5. model_probe      模型自动探测
   6. expiry_reminder  access / refresh token、权益包、会话状态的到期提醒
 
-issue #6：调度器后台签到默认 45s + 0~75s 抖动；手动 run_batch_checkin
+issue #6：调度器后台签到默认 20min + 0~10min 抖动；手动 run_batch_checkin
 默认沿用历史短间隔（1.5s / 显式 gap），避免 /tasks/run HTTP 超时；手动要 45~120s
 错峰时传 interval=45, jitter=75 或设置 TRAE_MANUAL_CHECKIN_*。保活/权益刷新
 沿用 0.2s 节流。sleep/rng 均可注入，测试不会真等数分钟。
@@ -51,10 +51,10 @@ except Exception:                       # pragma: no cover - 防御半成品仓�
 # 常量与落盘位置
 # ---------------------------------------------------------------------------
 DEFAULT_KEEPALIVE_THRESHOLD = 24 * 3600      # 到期前 24 小时保活（需求口径）
-# issue #6：批量签到默认 45~120 秒错峰（5 个号不再 5 秒内连打上游）。
+# 后台批量签到默认 20~30 分钟错峰，降低上游签到活动限流概率。
 # 真实运行时走 sleep；测试通过 make_pacing(sleep=..., rng=...) 注入，不会真等。
-DEFAULT_CHECKIN_INTERVAL_SECONDS = 45.0
-DEFAULT_CHECKIN_JITTER_SECONDS = 75.0
+DEFAULT_CHECKIN_INTERVAL_SECONDS = 20 * 60.0
+DEFAULT_CHECKIN_JITTER_SECONDS = 10 * 60.0
 # 手动 /tasks/run 不能因保守错峰把 HTTP 拖到 3~8 分钟：默认沿用历史的短间隔，
 # 想对手动批量也做 45~120s 错峰时用 interval/jitter 或 TRAE_MANUAL_CHECKIN_*。
 DEFAULT_MANUAL_CHECKIN_INTERVAL_SECONDS = 1.5
@@ -224,7 +224,7 @@ def make_pacing(kind="checkin", interval=None, jitter=None, sleep=None,
                 rng=None):
     """构造节流配置。
 
-    kind="checkin" 默认 45 秒 + 0~75 秒抖动（45~120s），用于签到；
+    kind="checkin" 默认 20 分钟 + 0~10 分钟抖动（20~30min），用于后台签到；
     kind="task"    默认 0.2 秒 + 0 抖动，保持既有保活/权益刷新节奏。
     sleep/rng 可注入：测试传假函数即可，不会真的 sleep 数分钟。
     """
@@ -2030,7 +2030,7 @@ def run_task(code, pool=None, accounts=None, trigger="manual", pacing=None,
     """执行单个任务（手动/调度统一入口）。未知任务返回 ok=False。
 
     pacing 只传给支持节流的任务（签到/保活/权益刷新）；未注入时各任务用
-    自己的默认值（签到 45~120s，保活/权益 0.2s），既有调用方无需改动。
+    自己的默认值（签到 20~30min，保活/权益 0.2s），既有调用方无需改动。
     """
     impl = _TASK_IMPLS.get(code)
     if impl is None:
@@ -2059,7 +2059,7 @@ def run_all_tasks(pool=None, accounts=None, trigger="manual", codes=None,
     """按固定顺序跑完维护任务（含每日签到），并把本轮摘要写入 last_cycle。
 
     pacing 只传给 daily_checkin（签到错峰）；保活/权益刷新仍按各自的 0.2s
-    默认值节流，避免整个巡检被 45~120s 拖慢。None 时签到用环境变量/默认值。
+    默认值节流，避免整个巡检被 20~30min 拖慢。None 时签到用环境变量/默认值。
     """
     started = time.time()
     results = {}
@@ -2067,7 +2067,7 @@ def run_all_tasks(pool=None, accounts=None, trigger="manual", codes=None,
     ok = True
     for code in (codes or TASK_ORDER):
         # 签到节流只用于 daily_checkin；保活/权益刷新沿用各自的 0.2s 默认，
-        # 避免调度巡检被 45~120s 的签到错峰拖慢。
+        # 避免调度巡检被 20~30min 的签到错峰拖慢。
         task_pacing = pacing if code == "daily_checkin" else None
         task_accounts = (checkin_accounts if code == "daily_checkin"
                          and checkin_accounts is not None else accounts)

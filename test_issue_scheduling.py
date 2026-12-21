@@ -2,7 +2,7 @@
 """issue #6 并发/调度回归测试（只读假账号，不触碰真实凭证）。
 
 覆盖：
-  · 批量签到默认错峰 45~120s，sleep/rng 可注入，测试不真等待；
+  · 后台批量签到默认错峰 20~30min，sleep/rng 可注入，测试不真等待；
   · 保活/权益刷新沿用 0.2s 节流，同样可注入；
   · 调度器 09:00/21:00 加 0~25 分钟窗口抖动，clock/rng 可注入；
   · 抖动窗口跨重启保留、错过不补跑、异常不被吞成成功；
@@ -193,7 +193,7 @@ class PacingConfigTests(Issue6TestBase):
             "TRAE_TASK_JITTER_SECONDS": "",
         }, clear=False):
             self.assertEqual(trae_tasks.pacing_defaults("checkin"),
-                             {"interval": 45.0, "jitter": 75.0})
+                             {"interval": 1200.0, "jitter": 600.0})
             self.assertEqual(trae_tasks.pacing_defaults("task"),
                              {"interval": 0.2, "jitter": 0.0})
 
@@ -215,7 +215,7 @@ class PacingConfigTests(Issue6TestBase):
             "TRAE_CHECKIN_JITTER_SECONDS": "-9",
         }, clear=False):
             values = trae_tasks.pacing_defaults("checkin")
-            self.assertEqual(values["interval"], 45.0)
+            self.assertEqual(values["interval"], 1200.0)
             self.assertEqual(values["jitter"], 0.0)
 
     def test_make_pacing_injection_does_not_sleep(self):
@@ -228,6 +228,15 @@ class PacingConfigTests(Issue6TestBase):
         self.assertEqual(sleeps, [2.0])
         self.assertEqual(trae_tasks.pacing_view(pacing),
                          {"kind": "checkin", "interval": 1.0, "jitter": 2.0})
+
+    def test_default_checkin_delay_stays_between_20_and_30_minutes(self):
+        for ratio, expected in ((0.0, 20 * 60), (1.0, 30 * 60)):
+            with self.subTest(ratio=ratio):
+                sleeps = []
+                pacing = trae_tasks.make_pacing(
+                    "checkin", sleep=sleeps.append, rng=FakeRng(ratio))
+                trae_tasks._pace(pacing, 1)
+                self.assertEqual(sleeps, [expected])
 
 
 class DailyCheckinPacingTests(Issue6TestBase):
@@ -661,10 +670,37 @@ class SchedulerJitterTests(Issue6TestBase):
             scheduler = trae_scheduler.Scheduler(
                 pool, state_dir=self.tmp, clock=clock, rng=FakeRng(0.5),
                 schedule_jitter_seconds=0)
-        self.assertEqual(scheduler.checkin_pacing["interval"], 45.0)
-        self.assertEqual(scheduler.checkin_pacing["jitter"], 75.0)
+        self.assertEqual(scheduler.checkin_pacing["interval"], 1200.0)
+        self.assertEqual(scheduler.checkin_pacing["jitter"], 600.0)
         self.assertEqual(scheduler.checkin_pacing["source"],
                          "scheduler_default")
+
+    def test_scheduler_migrates_legacy_checkin_defaults(self):
+        for interval, jitter in ((45.0, 75.0), (1800.0, 0.0)):
+            with self.subTest(interval=interval, jitter=jitter):
+                state_dir = os.path.join(self.tmp, "legacy-%s" % int(interval))
+                os.makedirs(state_dir)
+                with open(os.path.join(state_dir, "scheduler.json"), "w",
+                          encoding="utf-8") as fh:
+                    json.dump({
+                        "kind": "scheduler_state",
+                        "checkin_pacing": {
+                            "kind": "checkin",
+                            "interval": interval,
+                            "jitter": jitter,
+                        },
+                    }, fh)
+                pool = FakePool([FakeAccount("a")],
+                                directory=os.path.join(state_dir, "accounts"))
+                os.makedirs(pool.dir, exist_ok=True)
+                scheduler = trae_scheduler.Scheduler(
+                    pool, state_dir=state_dir,
+                    clock=FakeClock(local_epoch(2026, 11, 11, 8, 30, 0)),
+                    rng=FakeRng(0.5), schedule_jitter_seconds=0)
+                self.assertEqual(scheduler.checkin_pacing["interval"], 1200.0)
+                self.assertEqual(scheduler.checkin_pacing["jitter"], 600.0)
+                self.assertEqual(scheduler.checkin_pacing["source"],
+                                 "scheduler_default_migrated")
 
     def test_env_jitter_zero_gives_exact_hour(self):
         clock = FakeClock(local_epoch(2026, 11, 11, 8, 30, 0))
