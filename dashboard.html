@@ -4827,9 +4827,9 @@ async function adminRenderOverview(){
   const list=window.ACCOUNTS||[];
   const n=v=>v==null?'—':fmt(v);
   const totalTokens=u=>u.total_tokens??u.tokens;
-  const max=Math.max(1,...list.map(a=>Number(totalTokens(USAGE_BY_ACCOUNT[a.uid]||{}))||0));
+  const max=Math.max(1,...list.map(a=>Number(totalTokens(USAGE_BY_ACCOUNT[a.uidHash || a.uid]||{}))||0));
   box.innerHTML=list.length?'<table><thead><tr><th>账号 / 分组</th><th>状态</th><th>剩余积分</th><th>累计请求</th><th>累计 Token</th><th style="width:24%">Token 相对占比</th></tr></thead><tbody>'+list.map(a=>{
-    const u=USAGE_BY_ACCOUNT[a.uid]||{},v=totalTokens(u);const state=!a.enabled?'停用':a.inCooldown?'冷却':a.expiresIn==='expired'?'过期':a.lastError?'有错误记录':'已启用';
+    const u=USAGE_BY_ACCOUNT[a.uidHash || a.uid]||{},v=totalTokens(u);const state=!a.enabled?'停用':a.inCooldown?'冷却':a.expiresIn==='expired'?'过期':a.lastError?'有错误记录':'已启用';
     return '<tr><td><b>'+esc(a.nickname||a.uid)+'</b><div class="hint" style="margin:0">'+esc(a.group||'未分组')+' · '+esc(a.realm||'intl')+'</div></td><td>'+esc(state)+'</td><td>'+n(a.credits&&a.credits.remain)+'</td><td>'+n(u.requests)+'</td><td>'+n(v)+'</td><td><span class="bar-fill" style="width:'+(v==null?0:Math.max(0,Number(v)/max*100))+'%;min-width:0"></span></td></tr>';
   }).join('')+'</tbody></table>':'<div class="stat-empty">尚无账号。添加或导入账号后显示真实横向对比。</div>';
   const enabled=list.filter(a=>a.enabled), cooldown=list.filter(a=>a.inCooldown), errors=list.filter(a=>a.lastError), unknown=list.filter(a=>!a.credits);
@@ -6049,7 +6049,7 @@ function renderAvailableModels(){
   tb.innerHTML = MODELS_DATA.map(m => {
     // 1. 峰谷价 / 消费倍率（官方 promotion + price_factor）
     const pf2 = v => Number(v).toFixed(2) + 'x';
-    const promo = (m.off_peak && m.off_peak.active) ? m.off_peak : null;
+    const promo = m.off_peak || null;
     const peak = (m.price_factor_peak != null) ? Number(m.price_factor_peak) : null;
     const valley = (m.price_factor_valley != null) ? Number(m.price_factor_valley)
                  : ((m.price_factor != null) ? Number(m.price_factor) : null);
@@ -6057,12 +6057,20 @@ function renderAvailableModels(){
     // 当前是否正处于低谷时段：优先后端字段，再按浏览器本地时间即时复算
     // （窗口跨午夜，如 22:00-08:00；看板刷新间隔内也会随时间自动切换）
     let activeNow = !!m.off_peak_active_now;
-    if(promo && promo.window_start && promo.window_end){
-      const toMin = s => { const p = String(s).split(':'); return (parseInt(p[0],10)||0)*60 + (parseInt(p[1],10)||0); };
+    const toMin = s => { const p = String(s).split(':'); return (parseInt(p[0],10)||0)*60 + (parseInt(p[1],10)||0); };
+    const applyWindow = (start, end) => {
+      if(!start || !end) return activeNow;
       const nowD = new Date();
       const cur = nowD.getHours() * 60 + nowD.getMinutes();
-      const ws = toMin(promo.window_start), we = toMin(promo.window_end);
-      activeNow = (ws === we) ? true : (ws > we ? (cur >= ws || cur < we) : (cur >= ws && cur < we));
+      const ws = toMin(start), we = toMin(end);
+      return (ws === we) ? true : (ws > we ? (cur >= ws || cur < we) : (cur >= ws && cur < we));
+    };
+    if(promo && promo.window_start && promo.window_end){
+      activeNow = applyWindow(promo.window_start, promo.window_end);
+    }
+    if(promo && Array.isArray(promo.windows) && promo.windows.length){
+      const w = promo.windows[0];
+      activeNow = applyWindow(w && w.start, w && w.end);
     }
     let credBadge = '-';
     // 判定顺序：官方 promotion（峰谷/低谷高亮）优先 —— is_free 是"含免费权益"
@@ -6095,7 +6103,8 @@ function renderAvailableModels(){
           + '低谷自 ' + esc(promo.window_start || '') + ' 起 · ' + esc(promo.badge || '') + '</div>';
       }
     } else if(valley === 0){
-      const was = (orig != null && orig > 0) ? (' <span style="font-size:10px;color:var(--dim);text-decoration:line-through">原 ' + pf2(orig) + '</span>') : '';
+      const origPeakAboveValley = (orig != null && orig > valley);
+      const was = origPeakAboveValley ? (' <span style="font-size:10px;color:var(--dim);text-decoration:line-through">原 ' + pf2(orig) + '</span>') : '';
       credBadge = '<span class="badge ok" style="background:rgba(38,187,130,.15);color:#26bb82">限时免费 0.00x</span>' + was;
     } else if(peak != null && valley != null && peak !== valley){
       credBadge = '<span class="badge s">峰 ' + pf2(peak) + ' → 谷 ' + pf2(valley) + '</span>';
@@ -6444,12 +6453,16 @@ function renderGrowthTasks(r){
       let stBadge = '<span class="badge">' + esc(t.status) + '</span>';
       if(t.status === 'claimed'){
         stBadge = '<span class="badge off">已领取</span>';
-      } else if(t.status === 'completed' || t.current >= t.target){
+      } else if(t.status === 'completed' && (t.reward_text || t.reward_credit || t.reward_energy)){
         stBadge = '<span class="badge ok">待领奖</span>';
+      } else if(t.status === 'completed' || t.current >= t.target){
+        stBadge = '<span class="badge ok">' + '已完成' + '</span>';
       } else if(t.status === 'accepted' || t.status === 'in_progress'){
         stBadge = '<span class="badge s">进行中</span>';
       } else if(t.status === 'not_accepted'){
         stBadge = '<span class="badge">未接取</span>';
+      } else {
+        stBadge = '<span class="badge">未完成</span>';
       }
       const prog = t.accounts_by_state ? '多账号'
                  : ((t.status === 'claimed' || t.status === 'completed') ? '已达成'
@@ -7394,7 +7407,8 @@ function checkinState(a, todayStr, now){
   const credits = (a && a.credits) || {};
   const raw = checkinLegacyDate(credits.checkin_at);
   const date = a && a.lastCheckinDate || (raw ? localDayString(raw) : '');
-  if(a && typeof a.checkedInToday === 'boolean') return {done: a.checkedInToday, date: date};
+  if(a && a.checkedInToday) return {done: true, date: date};
+  if(a && typeof a.checkedInToday === 'boolean') return {done: false, date: date};
   now = now || new Date();
   const observed = raw || checkinLegacyDate(a && a.lastCheckinDate);
   return {done: credits.checked_in === true && !!observed && observed <= now
@@ -7457,7 +7471,7 @@ function accountRow(a){
   // JWT; treat it as untrusted and keep it to a safe charset.
   const uidAttr = esc(String(a.uid || '').replace(/[^\w.@-]/g, ''));
   const nameAttr = esc(String(a.nickname || '').replace(/["'\\<>]/g, ''));
-  const usage = USAGE_BY_ACCOUNT[a.uid] || {};
+  const usage = USAGE_BY_ACCOUNT[a.uidHash || a.uid] || {};
   const _ckOff = !a.enabled && a.realm === 'cn'
     ? '<label class="ck-when-off" title="停用推理后仍参与每日签到">'
       + '<input type="checkbox" ' + (a.checkinWhenDisabled ? 'checked' : '')
@@ -7638,7 +7652,7 @@ function accountQuota(cred){
 }
 
 function acctSortValue(a, key){
-  const usage = USAGE_BY_ACCOUNT[a.uid] || {};
+  const usage = USAGE_BY_ACCOUNT[a.uidHash || a.uid] || {};
   switch(key){
     case "realm":    return a.realm === "cn" ? 0 : 1;
     case "name":     return String(a.nickname || a.uid || "").trim();
@@ -7754,7 +7768,7 @@ async function loadAccounts(){
     const [acct, byAcct] = await Promise.all([getJSON('/accounts?realm=all'), getJSON('/usage/by-account')]);
     window.ACCOUNTS = acct.accounts || [];
     USAGE_BY_ACCOUNT = {};
-    (byAcct.accounts || []).forEach(a => { USAGE_BY_ACCOUNT[a.account] = a; });
+    (byAcct.accounts || []).forEach(a => { USAGE_BY_ACCOUNT[a.account_hash || a.account] = a; });
     renderAccounts();
     adminSyncGroups(); adminRenderOverview();
     updateUI();
