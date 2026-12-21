@@ -1550,7 +1550,6 @@ def claim_checkin(account, realm=None, timeout=30, confirm_delay=None, attempts=
             "retryable": bool(error.get("retryable")),
             "message": message,
             "raw": {"claim": raw, "status": after}}
-            "raw": {"claim": raw, "status": after}}
 
 
 def generate_temp_token(account, realm=None, timeout=30):
