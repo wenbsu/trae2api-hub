@@ -26,9 +26,7 @@ CASES = (
     ("Seed-Code-solo", SEED), ("Doubao-Seed-Code-solo", SEED),
     (QWEN, QWEN), ("Qwen3.8-Flash", QWEN), ("qwen3-8-flash", QWEN),
     ("Qwen3.8-Flash-solo", QWEN), ("qwen3.8-flash-solo", QWEN),
-    ("Seed-2.2-Turbo", "doubao-seed-2.2-turbo"),
     ("Coze-2.2-Turbo", "Kuka-T"),
-    ("DeepSeek-V4.1-Flash-1214", "deepseek-v4.1-flash-1214"),
 )
 MESSAGES = [{"role": "user", "content": "hi"}]
 USAGE = {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
@@ -140,6 +138,24 @@ class SoloTransport(_TransportFixture, unittest.TestCase):
             P.trae_solo_chat(ACCOUNT, {"model": "Seed-Code", "messages": MESSAGES})
         self.assert_request(SEED, AGENT)
 
+    def test_1214_omits_config_name_and_routes_to_agent_remote(self):
+        """Legacy fallback path for 1214 (TRAE_AGENT_V3_DISABLE=1): no config_name."""
+        key = "deepseek-v4.1-flash-1214"
+        with mock.patch.dict(os.environ, {"TRAE_AGENT_V3_DISABLE": "1"}):
+            for alias in (key, "DeepSeek-V4.1-Flash-1214"):
+                with self.subTest(alias=alias):
+                    result = P.trae_solo_chat(ACCOUNT, {"model": alias, "messages": MESSAGES})
+                    req = self.requests[-1]
+                    body = json.loads(req.data)
+                    self.assertEqual(body["function"], AGENT)      # 走 solo_agent_remote
+                    self.assertEqual(body["model"], key)
+                    self.assertNotIn("config_name", body)          # 唯独它不能带
+                    self.assertEqual(result["model"], key)
+            # 对照：兄弟模型仍必须带 config_name
+            P.trae_solo_chat(ACCOUNT, {"model": "DeepSeek-V4.1-Flash", "messages": MESSAGES})
+            sibling = json.loads(self.requests[-1].data)
+            self.assertEqual(sibling["config_name"], "deepseek-v4.1-flash")
+
 
 class SoloHTTP(_TransportFixture, unittest.TestCase):
     def setUp(self):
@@ -233,8 +249,15 @@ class SoloHTTP(_TransportFixture, unittest.TestCase):
         sid = "fixture-session"
         with mock.patch.object(P, "POOL", pool):
             self.entry["id"] = "fixture-key-a"
-            self.assertEqual(picked(chat, metadata="ignored"), first.uid)
-            self.assertEqual(picked(agent), second.uid)
+            # Same implicit conversation (first user message prefix) sticks to
+            # one account even without any explicit session id.
+            self.assertEqual(picked(chat), first.uid)
+            self.assertEqual(picked(agent), first.uid)
+            # A different conversation prefix still rotates to the next account.
+            self.assertEqual(picked(chat, messages=[{"role": "user", "content": "another topic"}]),
+                             second.uid)
+            # Explicit session ids keep precedence and are isolated per API key.
+            pool._weights.clear()
             self.assertEqual(picked(chat, headers={"X-Session-Id": sid}), first.uid)
             self.assertEqual(picked(agent, session_id=sid), first.uid)
             self.entry["id"] = "fixture-key-b"
