@@ -36,6 +36,8 @@ class UpdateCheckTests(unittest.TestCase):
         jsdelivr_payload = {"versions": [{"version": "1.7.5"}]}
         with mock.patch.object(trae_proxy, "VERSION", "1.7.4"), \
                 mock.patch.object(trae_proxy.urllib.request, "urlopen") as opener, \
+                mock.patch.object(trae_proxy, "validate_public_http_url",
+                                  side_effect=lambda url: url), \
                 mock.patch.object(trae_proxy, "_update_cache", {"at": 0, "data": None}):
             opener.side_effect = [OSError("GitHub unreachable"),
                                   FakeResponse(jsdelivr_payload)]
@@ -50,6 +52,8 @@ class UpdateCheckTests(unittest.TestCase):
         github_payload = {"tag_name": "v1.7.5", "html_url": "https://example.com/r"}
         with mock.patch.object(trae_proxy, "VERSION", "1.7.4"), \
                 mock.patch.object(trae_proxy.urllib.request, "urlopen") as opener, \
+                mock.patch.object(trae_proxy, "validate_public_http_url",
+                                  side_effect=lambda url: url), \
                 mock.patch.object(trae_proxy, "_update_cache", {"at": 0, "data": None}):
             opener.return_value = FakeResponse(github_payload)
             info = trae_proxy.check_for_update(force=True)
