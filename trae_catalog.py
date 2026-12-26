@@ -479,7 +479,12 @@ def _index(realm):
     with _LOCK:
         index = _INDEX_CACHE.get(realm)
         if index is None:
-            index = _Index(realm, all_models(realm))
+            # DeepSeek-V4-Flash also names a non-chat solo_coder key.
+            # Prefer the upstream chat alias without editing the snapshot.
+            extra = compatibility_models(realm)
+            names = {m["display_name"] for m in extra}
+            models = [m for m in all_models(realm) if m.get("chat") or m["key"] not in names]
+            index = _Index(realm, models + extra)
             _INDEX_CACHE[realm] = index
         return index
 
@@ -498,7 +503,7 @@ def all_models(realm):
 
 
 def models_for_realm(realm):
-    """该区 **chat 面** 条目（/v1/models 用）：国际版 10 / 国内版 20（实测）。"""
+    """该区 **chat 面** 条目（/v1/models 用）：国际版 10 / 国内版 24（不含兼容路由）。"""
     return [m for m in all_models(realm) if m.get("chat")]
 
 
@@ -857,9 +862,32 @@ V5_MODEL_KEYS = frozenset({
 })
 
 
+# Additional known CN routes. Keep the client snapshot and its pricing intact.
+CN_COMPAT_NAMES = {
+    "DeepSeek-V4-Flash-Official": "DeepSeek-V4-Flash",
+    "glm-5.2": "GLM-5.2",
+    "kimi-k2.8-preview": "Kimi-K2.8-Preview",
+    "qwen-3.7-plus": "Qwen3.7-Plus",
+    "Doubao-Seed-2.1-Pro": "Seed-2.1-Pro-0915",
+    "Doubao-Seed-Evolving": "Seed-Evolving",
+    "minimax-m2.7": "MiniMax-M2.7",
+    "qwen-3.6-plus": "Qwen-3.6-Plus",
+}
+
+
+def compatibility_models(realm):
+    if realm != "cn":
+        return []
+    present = realm_keys(realm)
+    return [dict(key=key, upstream_key=key, name=key, display_name=name,
+                 aliases=[key, name], compatibility=True, transport_known=True,
+                 solo_transport="v5" if key in V5_MODEL_KEYS else "llm_utils_chat")
+            for key, name in CN_COMPAT_NAMES.items() if key not in present]
+
+
 def _merge_dynamic(realm, items, source_tag):
     """Join advisory UI metadata to this realm's chat snapshot, never inference state."""
-    known = {m["upstream_key"]: m for m in models_for_realm(realm)}
+    known = {m["upstream_key"]: m for m in models_for_realm(realm) + compatibility_models(realm)}
     merged = {}
     for raw in items:
         row = _normalize_live_raw(raw)

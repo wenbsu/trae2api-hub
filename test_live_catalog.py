@@ -79,6 +79,18 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual({r["upstream_key"] for r in got}, catalog.realm_keys("cn"))
         self.assertNotIn("secret", source)
 
+    def test_compatibility_names_survive_live_metadata(self):
+        rows = catalog.available_models("cn", fetcher=lambda *_: [
+            {"name": "glm-5.2", "status": True, "selectable": False},
+            {"name": "minimax-m2.7", "status": True, "selectable": True},
+        ])
+        by_key = {r["upstream_key"]: r for r in rows}
+        self.assertEqual(by_key["glm-5.2"]["display_name"], "GLM-5.2")
+        self.assertFalse(by_key["glm-5.2"]["available"])
+        self.assertTrue(by_key["minimax-m2.7"]["available"])
+        self.assertEqual(by_key["minimax-m2.7"]["solo_transport"], "v5")
+        self.assertNotIn("glm-5.2", catalog.realm_keys("cn"))
+
     def test_partial_list_does_not_hide_known_or_route_new_model(self):
         known = "kimi-k3"
         unchanged = "glm-5.3"

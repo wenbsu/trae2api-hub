@@ -93,8 +93,8 @@ class SoloTransport(_TransportFixture, unittest.TestCase):
         canonical = set(P.SOLO_MODEL_ALIASES.values())
         cn_agent_keys = {m["key"] for m in P.trae_catalog.all_models("cn")
                          if "solo_agent" in m.get("groups", ())}
-        self.assertEqual(len(canonical), 24)
-        self.assertEqual(canonical, cn_agent_keys)
+        self.assertEqual(len(cn_agent_keys), 24)
+        self.assertEqual(canonical, cn_agent_keys | P.COMPAT_WORK_MODELS)
         for key in canonical:
             with self.subTest(key=key):
                 self.assertIn(key, P.SOLO_AGENT_MODELS)
@@ -105,6 +105,54 @@ class SoloTransport(_TransportFixture, unittest.TestCase):
         for alias in ("glm-5.3", "GLM-5.3-solo", "provider/Seed-Code", "qoder/Qwen3.8-Flash"):
             with self.subTest(alias=alias):
                 self.assertIsNone(P._solo_agent_only_key(alias))
+
+    def test_compatibility_routes_and_gateway_list(self):
+        rows = dict(P.fetch_models("cn"))
+        self.assertEqual(len(rows), 32)
+        self.assertEqual(len(P.fetch_models("intl")), 10)
+        self.assertEqual(P._routed_solo_key("Step-5-Preview"), "step-5-preview")
+        self.assertEqual(P._routed_solo_key("Step-5"), "step-5-preview")
+        for key, meta in rows.items():
+            with self.subTest(key=key):
+                self.assertEqual(P._routed_solo_key(meta["display_name"]), key)
+                self.assertEqual(P._routed_solo_key(key), key)
+                if meta.get("compatibility"):
+                    self.assertEqual(P.exclusive_realm(meta["display_name"]), "cn")
+                    self.assertEqual(P.trae_catalog.resolve_upstream_key(meta["display_name"]), key)
+                    self.assertIsNone(P._routed_solo_key("qoder/" + key))
+                    if key in ("minimax-m2.7", "qwen-3.6-plus"):
+                        self.assertTrue(P._v5_enabled(key))
+                    else:
+                        self.assertEqual(P.solo_function_for(key), WORK)
+        with mock.patch.object(P, "model_availability", return_value=True):
+            visible = P.filter_visible_models([P.model_entry(k, m, "cn") for k, m in rows.items()])
+            self.assertEqual(len(visible), 27)
+            with mock.patch.dict(os.environ, TRAE_V5_DISABLE="1"):
+                self.assertFalse(P.model_entry("minimax-m2.7", rows["minimax-m2.7"], "cn")["available"])
+
+    def test_compatibility_probe_uses_gateway(self):
+        with mock.patch.object(P, "_trae_v5_chat", return_value={"content": "OK"}) as v5:
+            row = P.trae_probe.probe_one(ACCOUNT, "minimax-m2.7", "cn", chat=P._probe_chat)
+            self.assertTrue(row["ok"], row)
+            v5.assert_called_once()
+        with mock.patch.object(P, "_trae_solo_legacy_chat_once", return_value={"content": "OK"}) as solo:
+            row = P.trae_probe.probe_one(ACCOUNT, "glm-5.2", "cn", chat=P._probe_chat)
+            self.assertTrue(row["ok"], row)
+            solo.assert_called_once()
+
+    def test_v5_access_requires_success_and_ready_account(self):
+        account = SimpleNamespace(ready=mock.Mock(return_value=True))
+        pool = SimpleNamespace(by_realm=lambda realm: [account], count_ready=lambda **kw: 1)
+        meta = dict(P.fetch_models("cn"))["glm-5.4"]
+        with mock.patch.object(P, "POOL", pool), mock.patch.object(
+                P.trae_v5, "open_v5_chat", return_value=SimpleNamespace()), mock.patch.object(
+                P.trae_v5, "iter_v5_deltas", return_value=[({"content": "OK"}, "stop", None)]):
+            resp = P._open_v5_chat(account, {}, "glm-5.4")
+            self.assertFalse(P.model_entry("glm-5.4", meta, "cn")["available"])
+            list(P._v5_delta_stream(resp))
+            self.assertTrue(P.model_entry("glm-5.4", meta, "cn")["available"])
+            account.ready.return_value = False
+            self.assertFalse(P.model_entry("glm-5.4", meta, "cn")["available"])
 
     def test_free_client_locks_and_unlocked_model_availability(self):
         models = P.trae_catalog.models_for_realm("cn")

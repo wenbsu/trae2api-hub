@@ -449,13 +449,21 @@ CN 的 SOLO/Agent 模型通过纯 HTTP 通道执行：
 
 ### 已接入
 
-    /v1/chat/completions  -> 自动识别 24 个 SOLO 模型
+    /v1/chat/completions  -> 识别 24 个目录模型和 8 个兼容模型
     /v1/responses         -> 同一批国内版模型，支持 JSON 回复和流式 SSE
     /v1/agent/chat        -> 显式 Agent 入口
 
+国内版保留客户端的 24 个模型及原有价格、折扣信息。网关另外提供以下 8 个兼容模型，列表中的 `compatibility` 字段为 `true`。
+
+- SOLO 通道支持 `DeepSeek-V4-Flash`、`GLM-5.2`、`Kimi-K2.8-Preview`、`Qwen3.7-Plus`、`Seed-2.1-Pro-0915` 和 `Seed-Evolving`。
+- v5 通道支持 `MiniMax-M2.7` 和 `Qwen-3.6-Plus`。关闭 v5 后，默认列表隐藏这两个兼容模型。
+- `Step-5-Preview` 仍可作为 `Step-5` 的旧名称使用。
+
+网关能识别 32 个国内版模型。实际可用性还取决于账号权限、冷却状态和上游是否仍提供该模型。面板探测使用对应的请求通道，结果单独显示在 `probe` 字段中。
+
 三个入口均支持模型显示名、上游名称及 `-solo` 后缀。带锁的 `GLM-5.4`、
 `MiniMax-M4-Highspeed`、`Kimi-K3.1-Pro-Highspeed`、`Kimi-K3.1-Pro` 和
-`Qwen4-Max` 会标记为 `upgrade_required`，免费账号不可用。
+`Qwen4-Max` 会标记为 `upgrade_required`，免费账号不可用。如果某个就绪账号通过 v5 成功返回正文或工具调用，网关会在本次进程内记住该账号对该模型的访问权限一小时。
 
 Codex 的自定义提供商可将 `base_url` 指向网关的 `/v1`，使用 `wire_api = "responses"` 和 `supports_websockets = false`。流式请求会逐段返回正文。函数工具和自由格式工具由客户端执行，工具结果使用同一个 `call_id` 回传。多轮请求需要把历史放在 `input` 中。
 

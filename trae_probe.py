@@ -93,7 +93,7 @@ def _status_from_error(exc):
     return "error"
 
 
-def probe_one(account, model, realm, timeout=60):
+def probe_one(account, model, realm, timeout=60, chat=None):
     """探测单个模型；永远返回 dict，不抛异常。"""
     import trae_client as client
     started = time.time()
@@ -107,7 +107,7 @@ def probe_one(account, model, realm, timeout=60):
     except Exception:
         pass
     try:
-        out = client.chat_once(
+        out = (chat or client.chat_once)(
             account, realm=realm, model=model,
             messages=[{"role": "user", "content": "只回复 OK"}],
             stream=True, max_tokens=8, temperature=0, timeout=timeout)
@@ -136,7 +136,7 @@ def probe_one(account, model, realm, timeout=60):
 
 
 def probe_models(accounts, models, limit=None, force=False, stale_seconds=86400,
-                 on_progress=None, stop_event=None):
+                 on_progress=None, stop_event=None, chat=None):
     """按模型探测；accounts/models 由调用方提供（避免与 proxy 循环依赖）。
 
     models: [{"key":..., "realm":..., "meta":...}]
@@ -184,7 +184,8 @@ def probe_models(accounts, models, limit=None, force=False, stale_seconds=86400,
         realm = item.get("realm") or "cn"
         candidates = [a for a in accounts
                       if getattr(a, "enabled", True)
-                      and getattr(a, "realm", realm) == realm]
+                      and getattr(a, "realm", realm) == realm
+                      and (not hasattr(a, "ready") or a.ready(model=key))]
         if not candidates:
             row = {"model": key, "realm": realm, "ok": False,
                    "status": "no_account", "at": time.time(),
@@ -193,7 +194,7 @@ def probe_models(accounts, models, limit=None, force=False, stale_seconds=86400,
             failed += 1
         else:
             account = candidates[(done) % len(candidates)]
-            row = probe_one(account, key, realm)
+            row = probe_one(account, key, realm, chat=chat)
             results.append(row)
             if row.get("ok"):
                 ok += 1

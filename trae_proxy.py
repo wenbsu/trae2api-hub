@@ -94,7 +94,7 @@ except Exception:                           # ImportError / 语法错误都回�
 
 TRAE_CLIENT_SOURCE = "trae_client" if _trae_client is not None else "embedded"
 
-VERSION = "1.15.0"
+VERSION = "1.15.1"
 
 
 def _version_from_git_tag(root=None):
@@ -119,11 +119,7 @@ def _version_from_git_tag(root=None):
 
 # Issue #20: models only reachable through the native v5/generate harness
 # HTTP transport (catalog-only in the legacy llm_utils_chat table).
-V5_MODELS = {
-    "minimax-m4", "minimax-m4-highspeed", "minimax-m3.1-flash",
-    "glm-5.4", "qwen4-max", "qwen-3.6-plus", "kimi-k3.1-pro",
-    "kimi-k3.1-pro-highspeed", "doubao-seed-2.2-turbo", "minimax-m2.7",
-}
+V5_MODELS = trae_catalog.V5_MODEL_KEYS
 V5_MODEL_ALIASES = {
     "GLM-5.4": "glm-5.4", "MiniMax-M4": "minimax-m4",
     "MiniMax-M4-HighSpeed": "minimax-m4-highspeed",
@@ -145,6 +141,14 @@ SOLO_MODEL_ALIASES = {
     if "solo_agent" in model.get("groups", ())
     and model.get("chat") and model.get("display_name")
 }
+CN_RESTRICTED_MODELS = {m["key"] for m in trae_catalog.models_for_realm("cn")
+                        if m.get("free_access") is False}
+COMPAT_WORK_MODELS = {m["key"] for m in trae_catalog.compatibility_models("cn")
+                      if m["key"] not in V5_MODELS}
+for _key in COMPAT_WORK_MODELS:
+    SOLO_MODEL_ALIASES.setdefault(_key, _key)
+    SOLO_MODEL_ALIASES.setdefault(trae_catalog.CN_COMPAT_NAMES[_key], _key)
+SOLO_MODEL_ALIASES.setdefault("Step-5-Preview", "step-5-preview")
 SOLO_AGENT_MODELS = set(SOLO_MODEL_ALIASES)
 
 # 上游 llm_utils_chat 按 function 分组，两组的模型集合不通用：
@@ -157,7 +161,7 @@ SOLO_AGENT_ONLY = {
     if "solo_agent" in model.get("groups", ())
     and "solo_work_lite" not in model.get("groups", ())
 }
-SOLO_WORK_MODELS = {
+SOLO_WORK_MODELS = COMPAT_WORK_MODELS | {
     model["key"] for model in trae_catalog.all_models("cn")
     if "solo_work_lite" in model.get("groups", ())
 }
@@ -217,6 +221,10 @@ def _v5_enabled(model):
 def _routed_solo_key(model):
     """Return the CN SOLO key for model names dispatched by the Chat endpoint."""
     name = str(model or "")
+    if name.endswith("-solo"):
+        key = SOLO_MODEL_ALIASES.get(name[:-5])
+        if key in COMPAT_WORK_MODELS:
+            return key
     if name in SOLO_AGENT_MODELS:
         return SOLO_MODEL_ALIASES.get(name, name)
     return _solo_agent_only_key(name) or _v5_model_key(name)
@@ -480,18 +488,30 @@ def _v5_session_key(payload, scope="", explicit_session=None):
 def _open_v5_chat(account, payload, model_key, session_key=None, timeout=180):
     if trae_v5 is None:
         raise UpstreamStatus(502, "v5 transport module unavailable")
-    return trae_v5.open_v5_chat(_v5_account_obj(account), payload, model_key,
+    response = trae_v5.open_v5_chat(_v5_account_obj(account), payload, model_key,
                                 display_name=model_key, session_key=session_key,
                                 timeout=timeout)
+    if model_key in CN_RESTRICTED_MODELS:
+        response._cn_access = (account, model_key)
+    return response
 
 
 def _v5_delta_stream(resp):
     if trae_v5 is None:
         raise UpstreamStatus(502, "v5 transport module unavailable")
+    access = getattr(resp, "_cn_access", None)
+    answered = False
     for item in trae_v5.iter_v5_deltas(
             resp, terminal_checker=_terminal_provider_from_payload,
             status_mapper=trae_error_status, upstream_error_cls=UpstreamStatus,
             invalid_args_cls=InvalidToolArguments):
+        delta, finish, _ = item
+        if delta and (delta.get("content") or delta.get("tool_calls")):
+            answered = True
+        if isinstance(access, tuple) and answered and finish in ("stop", "tool_calls"):
+            account, key = access
+            if hasattr(account, "__dict__"):
+                account.__dict__.setdefault("_confirmed_cn_models", {})[key] = time.monotonic() + 3600
         yield item
 
 
@@ -3930,10 +3950,17 @@ def qoder_model_name(model):
     return raw[len(QODER_PREFIX):]
 
 
+def _with_compatibility_models(rows, realm):
+    seen = {key for key, _ in rows}
+    return rows + [(m["key"], m) for m in trae_catalog.compatibility_models(realm)
+                   if m["key"] not in seen]
+
+
 def fetch_models(realm=None, refresh=False):
     """Stable gateway pool catalog; no upstream account data or discovery overlay."""
     realm = trae_realm(realm or CURRENT_REALM)
-    return [(mid, meta) for mid, meta in read_local_models(realm) if is_chat_model(mid)]
+    rows = [(mid, meta) for mid, meta in read_local_models(realm) if is_chat_model(mid)]
+    return _with_compatibility_models(rows, realm)
 
 
 def fetch_model_diagnostics(realm, refresh=False):
@@ -3944,8 +3971,8 @@ def fetch_model_diagnostics(realm, refresh=False):
         return fetch_models(realm), "snapshot:no-account"
     rows, source = trae_catalog.available_models(realm, account=account, refresh=refresh,
                                                  with_source=True)
-    return [(row["upstream_key"], row) for row in rows
-            if is_chat_model(row["upstream_key"])], source
+    rows = [(row["upstream_key"], row) for row in rows if is_chat_model(row["upstream_key"])]
+    return _with_compatibility_models(rows, realm), source
 
 
 _CATALOG_DISCOVERY_STATUS = {}  # Panel-only fetch summary; no model names or account data.
@@ -3976,6 +4003,18 @@ MODEL_PROBE_STATE = {
 def probe_state():
     with MODEL_PROBE_LOCK:
         return json.loads(json.dumps(MODEL_PROBE_STATE))
+
+
+def _probe_chat(account, realm, model, messages, **opts):
+    if realm != "cn" or not _routed_solo_key(model):
+        import trae_client
+        return trae_client.chat_once(account, realm=realm, model=model, messages=messages, **opts)
+    payload = {"model": model, "messages": messages, "max_tokens": opts["max_tokens"]}
+    result = trae_solo_chat(account, payload, timeout=opts["timeout"])
+    text = result.get("content") or result.get("reasoning")
+    if not text:
+        raise ValueError("模型探测未返回内容")
+    return {"text": text, "usage": result.get("usage") or {}}
 
 
 def _probe_models_for_scope(scope):
@@ -4030,7 +4069,7 @@ def _run_model_probe(scope="current", limit=0, force=False):
                     MODEL_PROBE_STATE["failed"] += 1
 
         result = trae_probe.probe_models(accounts, models, limit=limit,
-                                         force=force, on_progress=progress)
+                                         force=force, on_progress=progress, chat=_probe_chat)
         with MODEL_PROBE_LOCK:
             MODEL_PROBE_STATE.update({
                 "state": "done", "finished_at": time.time(),
@@ -4241,6 +4280,18 @@ def off_peak_windows_active_now(windows, tz=None, now=None):
     return False
 
 
+def _confirmed_cn_access(mid):
+    """A Free lock can only be lifted by a recent successful response on a ready account."""
+    if not POOL or not hasattr(POOL, "by_realm"):
+        return False
+    now = time.monotonic()
+    for account in POOL.by_realm("cn"):
+        expiry = getattr(account, "_confirmed_cn_models", {}).get(mid, 0)
+        if expiry > now and account.ready(model=mid):
+            return True
+    return False
+
+
 def model_availability(mid, realm=None, meta=None):
     """该模型此刻在本机是否「可发车」：有就绪账号 + 未禁用 + 未在模型冷却。
 
@@ -4311,6 +4362,12 @@ def model_entry(mid, meta, realm=None):
     pool_available = model_availability(mid, realm, meta)
     item["available"] = (enabled and bool(pool_available) and catalog_available is not False
                          and not meta.get("catalog_only"))
+    if meta.get("compatibility"):
+        item["compatibility"] = True
+        item["solo_transport"] = meta["solo_transport"]
+        if mid in V5_MODELS and not _v5_enabled(mid):
+            item["available"] = False
+            item["disabled_reason"] = "v5 通道未启用"
     if meta.get("catalog_only"):
         item["catalog_only"] = True
         item["access"] = "catalog_only"
@@ -4333,7 +4390,7 @@ def model_entry(mid, meta, realm=None):
         item["available"] = False
         item["access"] = "upgrade_required"
         item["disabled_reason"] = "需要升级套餐：当前 Free 计划不可用（官方客户端同样加锁）"
-    if realm == "cn" and meta.get("free_access") is False:
+    if realm == "cn" and meta.get("free_access") is False and not _confirmed_cn_access(mid):
         item["upgrade_required"] = True
         item["available"] = False
         item["access"] = "upgrade_required"
@@ -11320,7 +11377,11 @@ class Handler(BaseHTTPRequestHandler):
             return quota_error
         # A model ban applies to equivalent names, but the Key allowlist
         # continues to match only the client-supplied identifier.
-        for name in (model, *aliases):
+        if realm == "cn":
+            key = _routed_solo_key(model)
+            if key:
+                aliases = (*aliases, key, *trae_catalog.aliases_for(key, "cn"))
+        for name in dict.fromkeys((model, *aliases)):
             blocked = self._cross_realm_error(name, realm) or self._banned_model_error(name)
             if blocked:
                 return blocked
