@@ -41,6 +41,7 @@ from collections import OrderedDict
 
 AGENT_V3_ORIGIN = "https://api5-normal.mchost.guru"
 TASK_PATH = "/api/agent/v3/create_agent_task"
+INTERRUPT_PATH = "/api/agent/v3/interrupt"
 UPLOAD_URL_PATH = "/api/ide/v1/get_resource_upload_url"
 UPLOAD_COMMIT_PATH = "/api/ide/v1/commit_resource_upload_result"
 
@@ -496,7 +497,7 @@ _urlopen = urllib.request.urlopen
 # ---------------------------------------------------------------------------
 # Image upload pipeline (must run as the same account that executes the task)
 # ---------------------------------------------------------------------------
-class _ImageCache(object):
+class _BoundedCache(object):
     def __init__(self, limit=2048):
         self.limit = limit
         self.data = OrderedDict()
@@ -524,7 +525,7 @@ class _ImageCache(object):
         return len(self.data)
 
 
-IMAGE_CACHE = _ImageCache()
+IMAGE_CACHE = _BoundedCache()
 
 
 def clear_image_cache():
@@ -824,13 +825,17 @@ def _render_message_parts(content, *, current, image_limit, image_remaining,
         text = _part_text(part)
         if text:
             pieces.append(text)
-    return "\n".join(pieces).strip(), image_remaining
+    return "\n".join(pieces), image_remaining
 
 
 def flatten_messages(messages, *, image_limit=None, image_total_limit=None):
-    """Flatten OpenAI messages for agent-v3.
+    """Serialize OpenAI messages into agent-v3's text input.
 
     Returns (prompt_text, current_images, system_prompt).
+
+    Agent-v3 receives a single text input, not Chat-style messages. Keep the
+    transcript as JSON Lines so each role, call ID and multiline result stays
+    in its own record. A final tool result continues the active user task.
 
     Only the trailing contiguous run of role=user messages at the very end of
     the conversation is the current turn.  Images inside that run are parsed,
@@ -859,91 +864,67 @@ def flatten_messages(messages, *, image_limit=None, image_total_limit=None):
                     turn_start -= 1
                 else:
                     break
-    # Find tool-call names for readable tool results.
-    call_names = {}
-    for msg in messages:
-        if not isinstance(msg, dict):
-            continue
-        for call in msg.get("tool_calls") or []:
-            if not isinstance(call, dict):
-                continue
-            fn = call.get("function") if isinstance(call.get("function"), dict) else {}
-            if call.get("id") and fn.get("name"):
-                call_names[str(call["id"])] = str(fn["name"])
     collected = {"images": []}
     remaining = image_total_limit
-    blocks, system_texts = [], []
-    seen_non_system = False
+    records, system_texts = [], []
+    last_role = None
     for idx, msg in enumerate(messages):
         if not isinstance(msg, dict):
             continue
         role = str(msg.get("role") or "user").strip().lower()
-        content = msg.get("content")
+        text, remaining = _render_message_parts(
+            msg.get("content"), current=role == "user" and idx >= turn_start,
+            image_limit=image_limit, image_remaining=remaining, collected=collected)
         if _is_system_role(role):
-            text, _ = _render_message_parts(content, current=False,
-                                            image_limit=image_limit,
-                                            image_remaining=remaining, collected=collected)
+            text = text.strip()
             if text:
                 system_texts.append(text)
             continue
-        seen_non_system = True
-        is_current = turn_start <= idx < len(messages)
-        if role == "user":
-            text, remaining = _render_message_parts(
-                content, current=is_current, image_limit=image_limit,
-                image_remaining=remaining, collected=collected)
-            blocks.append("User: " + text)
-        elif role == "assistant":
-            text, _ = _render_message_parts(content, current=False,
-                                            image_limit=image_limit,
-                                            image_remaining=remaining, collected=collected)
-            out = "Assistant: " + text if text else "Assistant:"
+        record = {"role": role, "content": text}
+        if role == "assistant":
+            calls = []
             for call in msg.get("tool_calls") or []:
                 if not isinstance(call, dict):
                     continue
                 fn = call.get("function") if isinstance(call.get("function"), dict) else {}
-                name = str(fn.get("name") or call.get("name") or "").strip()
                 args = fn.get("arguments")
-                if isinstance(args, (dict, list)):
-                    args = json.dumps(args, ensure_ascii=False)
-                args = "" if args is None else str(args)
-                cid = str(call.get("id") or "")
-                out += "\n[Assistant called tool %s (call_id=%s) with arguments: %s]" % (
-                    name, cid, args)
-            blocks.append(out)
+                calls.append({"id": str(call.get("id") or ""),
+                              "name": str(fn.get("name") or call.get("name") or "").strip(),
+                              "arguments": "" if args is None else args})
+            if calls:
+                record["tool_calls"] = calls
         elif role in ("tool", "function"):
-            text, _ = _render_message_parts(content, current=False,
-                                            image_limit=image_limit,
-                                            image_remaining=remaining, collected=collected)
-            cid = str(msg.get("tool_call_id") or "")
-            name = str(msg.get("name") or call_names.get(cid) or "").strip()
-            label = "Tool result (call_id=%s%s)" % (
-                cid, (", name=" + name) if name else "")
-            blocks.append(label + ":\n" + text)
-        else:
-            text, _ = _render_message_parts(content, current=False,
-                                            image_limit=image_limit,
-                                            image_remaining=remaining, collected=collected)
-            blocks.append("%s: %s" % (role or "user", text))
-    if not seen_non_system or not blocks:
+            record["tool_call_id"] = str(msg.get("tool_call_id") or "")
+            if msg.get("name"):
+                record["name"] = str(msg["name"])
+        records.append(json.dumps(record, ensure_ascii=False, separators=(",", ":")))
+        last_role = role
+    if not records:
         raise AgentV3Error("messages must contain a non-system message")
-    return "\n\n".join(blocks), collected["images"], "\n\n".join(system_texts)
+    prompt = "Conversation (oldest first; one JSON message per line):\n" + "\n".join(records)
+    if last_role in ("tool", "function"):
+        # Keep turn-dependent framing after the history for prefix caching.
+        prompt += ("\nContinue the current user task using the tool results above. "
+                   "There is no new user message.")
+    return prompt, collected["images"], "\n\n".join(system_texts)
 
 
-def _tool_specs(payload):
+def _selected_client_tools(payload):
     tools = payload.get("tools")
     choice = payload.get("tool_choice")
     choice_name = None
     if isinstance(choice, str):
         low = choice.strip().lower()
         if low == "none":
-            return [], {}, []
+            return
         if low not in ("", "auto", "required", "any"):
             choice_name = choice.strip()
     elif isinstance(choice, dict):
+        if choice.get("type") == "none":
+            return
         fn = choice.get("function") if isinstance(choice.get("function"), dict) else choice
         choice_name = str(fn.get("name") or "").strip() or None
-    specs, names, seen = [], [], set()
+    seen = set()
     if isinstance(tools, list):
         for tool in tools:
             if not isinstance(tool, dict):
@@ -952,24 +933,45 @@ def _tool_specs(payload):
             name = str(fn.get("name") or "").strip()
             if not name or name in seen or (choice_name and name != choice_name):
                 continue
-            desc = str(fn.get("description") or "")
-            params = fn.get("parameters")
-            if params is None:
-                params = {"type": "object", "properties": {}}
-            if isinstance(params, str):
-                try:
-                    json.loads(params)
-                    schema = params
-                except Exception:                      # noqa: BLE001
-                    schema = json.dumps({"type": "object", "properties": {}})
-            else:
-                schema = json.dumps(params, ensure_ascii=False)
-            specs.append({"name": name, "full_label": "client_" + name,
-                          "description": desc, "input_schema": schema})
-            names.append(name)
             seen.add(name)
+            yield name, fn
+
+
+_DISPATCH_TOOLS = {"ToolSearch", "DeferExecuteTool", "Agent", "SendMessage",
+                   "new_context", "run_mcp"}
+
+
+def _tool_label(name, declared):
+    # The model sees full_label during discovery. Avoid teaching it a different
+    # name from the transcript, except where Trae already owns the spelling.
+    label = name
+    if name in _DISPATCH_TOOLS:
+        while label in declared:
+            label = "client_" + label
+    return label
+
+
+def _tool_specs(payload):
+    specs = []
+    selected = dict(_selected_client_tools(payload))
+    for name, fn in selected.items():
+        desc = str(fn.get("description") or "")
+        params = fn.get("parameters")
+        if params is None:
+            params = {"type": "object", "properties": {}}
+        if isinstance(params, str):
+            try:
+                json.loads(params)
+                schema = params
+            except Exception:                          # noqa: BLE001
+                schema = json.dumps({"type": "object", "properties": {}})
+        else:
+            schema = json.dumps(params, ensure_ascii=False)
+        specs.append({"name": name, "full_label": _tool_label(name, selected),
+                      "description": desc, "input_schema": schema})
     if not specs:
         return [], {}, []
+    names = list(selected)
     return ([{"server_name": "client", "defer_loading_server_name": "client",
               "tools": specs}],
             {"client": names}, names)
@@ -1023,6 +1025,177 @@ def derive_conversation_id(messages, explicit_session=None, scope=""):
     raw[8] = (raw[8] & 0x3F) | 0x80
     h = bytes(raw).hex()
     return "%s-%s-%s-%s-%s" % (h[:8], h[8:12], h[12:16], h[16:20], h[20:32])
+
+
+# Only digests, expiry times and provider history IDs live beyond one request.
+_TOOL_HISTORY = _BoundedCache(limit=256)
+_HISTORY_TTL = 1800
+_HISTORY_LIMIT = 600
+
+
+def _digest(value):
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
+                                     separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _call_key(prefix, text, calls):
+    """Match the assistant the client actually saw, ignoring wire formatting."""
+    normalized = []
+    for call in calls:
+        if not isinstance(call, dict) or not isinstance(call.get("function"), dict):
+            return None
+        fn = call["function"]
+        args = fn.get("arguments")
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except ValueError:
+                return None
+        normalized.append((call.get("id"), fn.get("name"), args))
+    return _digest([prefix, text or "", normalized])
+
+
+class ToolTurn:
+    """Continue only the exact tool turn returned to this caller.
+
+    conversation_id alone is insufficient: two requests can start with the
+    same user text, or fork from an edited transcript. An incomplete or stale
+    match always uses the caller's complete transcript.
+    """
+
+    def __init__(self):
+        self.allowed = set()
+        self.prefix = None
+        self.ids = []
+        self.next_role = "user"
+        self.last_calls = []
+        self.pending = set()
+        self.full_body = None
+        self.retry = None
+        # Per-request execution state for streaming retry / cancellation.
+        self.retry_4011_body = None   # callable -> rebuilt body bytes (rotated scope)
+        self._retry_4011_open = None  # installed by open()
+        self._4011_retried = False
+        self.account = None
+        self.task_id = None
+        self.finished = False
+        self.saw_visible = False
+        self._interrupt_sent = False
+
+    def prepare(self, messages, uid, scope, conversation, model, servers):
+        scope_key = _digest([uid, str(scope or ""), conversation, model, servers])
+        start = len(messages)
+        while (start and isinstance(messages[start - 1], dict)
+               and messages[start - 1].get("role") == "tool"):
+            start -= 1
+        has_results = 0 < start < len(messages)
+        split = start - 1 if has_results else len(messages)
+        # Feed the input once even when looking up a long conversation prefix.
+        digest = hashlib.sha256(scope_key.encode())
+        for i, msg in enumerate(messages):
+            if i == split:
+                previous = digest.hexdigest()
+            digest.update(_digest(msg).encode())
+        self.prefix = digest.hexdigest()
+        if not has_results:
+            return messages
+        assistant = messages[split]
+        if not isinstance(assistant, dict) or assistant.get("role") != "assistant":
+            return messages
+        calls = assistant.get("tool_calls") or []
+        results = messages[start:]
+        if not isinstance(calls, list) or not calls or len(calls) != len(results):
+            return messages
+        ids = [c.get("id") for c in calls if isinstance(c, dict)]
+        returned = [m.get("tool_call_id") for m in results]
+        if (not all(isinstance(k, str) and k for k in ids + returned)
+                or len(set(ids)) != len(calls) or set(ids) != set(returned)):
+            return messages
+        key = _call_key(previous, assistant.get("content"), calls)
+        entry = _TOOL_HISTORY.get(key)
+        if not entry or entry[0] <= time.monotonic() or len(entry[1]) >= _HISTORY_LIMIT:
+            return messages
+        self.ids = list(entry[1])
+        return [m for m in messages[:split] if isinstance(m, dict)
+                and _is_system_role(m.get("role"))] + results
+
+    def observe(self, history_id, message):
+        """Accept only a complete user -> (assistant -> tools)* -> assistant run."""
+        if not self.prefix:
+            return
+        role = message.get("role")
+        if (not isinstance(history_id, str) or not history_id or len(history_id) > 128
+                or history_id in self.ids or len(self.ids) >= _HISTORY_LIMIT
+                or role != self.next_role):
+            self.prefix = None
+            return
+        self.ids.append(history_id)
+        if role == "assistant":
+            self.last_calls = [c.get("id") for c in message.get("tool_calls") or []]
+            if (not all(isinstance(k, str) and k for k in self.last_calls)
+                    or len(set(self.last_calls)) != len(self.last_calls)):
+                self.prefix = None
+                return
+            self.pending = set(self.last_calls)
+            self.next_role = "tool"
+        elif role == "tool":
+            cid = message.get("tool_call_id")
+            if not isinstance(cid, str) or cid not in self.pending:
+                self.prefix = None
+                return
+            self.pending.remove(cid)
+            self.last_calls = []
+            if not self.pending:
+                self.next_role = "assistant"
+        else:
+            self.next_role = "assistant"
+
+    def save(self, content, calls):
+        if self.prefix and calls and self.last_calls == [c["id"] for c in calls]:
+            key = _call_key(self.prefix, content, calls)
+            if key:
+                _TOOL_HISTORY.put(key, (time.monotonic() + _HISTORY_TTL, tuple(self.ids)))
+
+    def open(self, account, body_bytes, timeout):
+        response = open_task(account, body_bytes, timeout=timeout)
+        # Bind the exact set sent upstream to this response, including an empty
+        # tool_choice. SlottedResponse forwards attributes for the other APIs.
+        response.agent_v3_turn = self
+        self.account = account
+        self.task_id = None
+        self.finished = False
+        self.saw_visible = False
+        self._interrupt_sent = False
+        body_factory = self.retry_4011_body
+        if callable(body_factory):
+            def _open_retry_4011():
+                raw = body_factory()
+                fresh = open_task(account, raw, timeout=timeout)
+                fresh.agent_v3_turn = self
+                return fresh
+            self._retry_4011_open = _open_retry_4011
+        else:
+            self._retry_4011_open = None
+        if self.full_body:
+            full_body, self.full_body = self.full_body, None
+
+            def retry():
+                raw = json.dumps(full_body(), ensure_ascii=False).encode("utf-8")
+                return open_task(account, raw, timeout=timeout)
+
+            self.retry = retry
+        return response
+
+    def interrupt_if_unfinished(self):
+        """Free the upstream task if this response is abandoned before completion."""
+        if (self.finished or self._interrupt_sent or not self.task_id
+                or self.account is None):
+            return False
+        self._interrupt_sent = True
+        try:
+            return bool(interrupt_task(self.account, self.task_id))
+        except Exception:                              # noqa: BLE001
+            return False
 
 
 def _render_variables(uid, device_id, model_key, prompt, system_prompt, now=None):
@@ -1117,7 +1290,7 @@ def _render_variables(uid, device_id, model_key, prompt, system_prompt, now=None
 
 def build_task_body(account, payload, model_key, *, effort=None, uploader=None,
                     now=None, session_scope="", explicit_session=None,
-                    conversation_id=None):
+                    conversation_id=None, turn=None):
     """Build the create_agent_task JSON body for a chat payload.
 
     Uploads only current-turn images, with the same account, through uploader
@@ -1131,7 +1304,21 @@ def build_task_body(account, payload, model_key, *, effort=None, uploader=None,
         raise AgentV3Error("payload must be an object")
     if uploader is None:
         uploader = lambda acc, data, mime: upload_image(acc, data, mime)
-    prompt, images, system_prompt = flatten_messages(payload.get("messages"))
+    messages = payload.get("messages")
+    conv_id = conversation_id or derive_conversation_id(
+        messages, explicit_session=explicit_session, scope=session_scope)
+    tool_servers, tool_names, selected = _tool_specs(payload)
+    if turn is not None:
+        turn.allowed = set(selected)
+    if turn is not None and uid and tool_servers and isinstance(messages, list):
+        messages = turn.prepare(messages, uid, session_scope, conv_id, model_key, tool_servers)
+        if turn.ids:
+            # Only a pure tool-result suffix can match, so no image is uploaded
+            # twice if the provider no longer has the referenced history.
+            turn.full_body = lambda: build_task_body(
+                account, payload, model_key, effort=effort, uploader=uploader,
+                now=now, conversation_id=conv_id)
+    prompt, images, system_prompt = flatten_messages(messages)
     image_ids = []
     for image in images:
         image_id = uploader(account, image["data"], image["mime"])
@@ -1145,7 +1332,6 @@ def build_task_body(account, payload, model_key, *, effort=None, uploader=None,
         user_messages.append({"type": "image", "image_id": image_id})
         query_items.append({"type": "image", "data": {"image_id": image_id}})
     query = json.dumps(query_items, ensure_ascii=False)
-    tool_servers, tool_names, _ = _tool_specs(payload)
     system_prompt = system_prompt or ""
     raw_rules = []
     if system_prompt:
@@ -1155,9 +1341,6 @@ def build_task_body(account, payload, model_key, *, effort=None, uploader=None,
     # Reuse one conversation_id for the same conversation (and API key/scope):
     # Trae groups usage and provider prefix caches per conversation.  session_id
     # stays fresh per task turn, matching the official client.
-    conv_id = conversation_id or derive_conversation_id(
-        payload.get("messages"), explicit_session=explicit_session,
-        scope=session_scope)
     variables = _render_variables(uid, device_id, model_key, prompt,
                                   system_prompt, now=now)
     body = {
@@ -1190,7 +1373,7 @@ def build_task_body(account, payload, model_key, *, effort=None, uploader=None,
             "messages": user_messages,
             "query": query,
         },
-        "history_id_list": [],
+        "history_id_list": list(turn.ids) if turn else [],
         "missing_history": None,
         "available_tool_list": [],
         "mcp_tool_list": tool_servers,
@@ -1221,7 +1404,7 @@ def build_task_body(account, payload, model_key, *, effort=None, uploader=None,
         "is_remote_req": False,
         "mcp_folder_base_path": "",
         "enable_decouple_model_extra_config": True,
-        "history_message_limit": 600,
+        "history_message_limit": _HISTORY_LIMIT,
         "raw_rules": raw_rules,
     }
     if effort:
@@ -1238,6 +1421,43 @@ def open_task(account, body_bytes, *, timeout=180, origin=None, opener=None,
     req = urllib.request.Request(url, data=enc["body"].encode("ascii"),
                                  headers=headers, method="POST")
     return (opener or _urlopen)(req, timeout=timeout)
+
+
+def interrupt_task(account, task_id, *, timeout=None, opener=None, origin=None):
+    """Best-effort POST /api/agent/v3/interrupt for a task created by turn.open.
+
+    The official client sends {"task_id": <task_created.task_id>} to this
+    endpoint when the user stops a turn.  Calling it on client disconnect frees
+    the upstream task instead of leaving it running (and occupying account
+    concurrency) after this process stopped reading its stream.
+    """
+    tid = str(task_id or "").strip()
+    if not tid:
+        return False
+    if timeout is None:
+        try:
+            timeout = float(os.environ.get("TRAE_AGENT_V3_INTERRUPT_TIMEOUT") or 3)
+        except (TypeError, ValueError):
+            timeout = 3.0
+    base = _origin(account, origin)
+    headers = build_headers(account, accept="application/json", json_body=True)
+    data = json.dumps({"task_id": tid}, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(base + INTERRUPT_PATH, data=data, headers=headers, method="POST")
+    with (opener or _urlopen)(req, timeout=max(0.5, timeout)) as resp:
+        try:
+            raw = resp.read(4096)
+        except Exception:                              # noqa: BLE001
+            raw = b""
+    if not raw:
+        return True
+    try:
+        parsed = json.loads(raw.decode("utf-8", "replace"))
+    except Exception:                                  # noqa: BLE001
+        return True
+    code = parsed.get("code") if isinstance(parsed, dict) else None
+    if code not in (None, 0, "0", "200"):
+        raise AgentV3RemoteError(code, str(parsed.get("message") or "")[:200])
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -1284,6 +1504,163 @@ def iter_events(resp):
     item = emit()
     if item is not None:
         yield item
+
+
+def _stream_error_code(event, data):
+    if event not in ("error", "") or not isinstance(data, dict):
+        return None
+    err = data.get("error") if isinstance(data.get("error"), dict) else {}
+    code = data.get("code", err.get("code"))
+    return None if code is None else str(code)
+
+
+def _turn_events(resp, turn):
+    """Retry an expired provider history (4000105) or stuck conversation (4011) once.
+
+    Both retries happen strictly before any model delta reaches the caller:
+    - 4000105 (history invalid): falls back to the full transcript.
+    - 4011 before any client-visible delta: calls /api/agent/v3/interrupt for
+      this task's task_id (so the old task does not keep occupying the account),
+      then asks turn._retry_4011_open() (a fresh conversation_id) once.
+      A second 4011 (or any 4011 after output started) is yielded to the caller
+      unchanged so upstream rate limits are surfaced instead of amplified.
+    """
+    cur = resp
+    while True:
+        restarted = False
+        for event, data in iter_events(cur):
+            code = _stream_error_code(event, data)
+            if turn and turn.retry:
+                if code == "4000105":
+                    retry, turn.retry = turn.retry, None
+                    turn.ids.clear()
+                    with retry() as fresh:
+                        yield from iter_events(fresh)
+                    return
+                if event in ("history", "thought", "tool_call", "message", "output",
+                             "token_usage", "turn_completion", "done", "chat_done"):
+                    turn.retry = None
+            if turn and isinstance(data, dict) and event == "task_created":
+                tid = data.get("task_id")
+                if isinstance(tid, str) and tid.strip():
+                    turn.task_id = tid.strip()
+            if (turn and code == "4011" and not turn.saw_visible
+                    and not turn._4011_retried and callable(turn._retry_4011_open)):
+                turn._4011_retried = True
+                old_tid, turn.task_id = turn.task_id, None
+                turn._interrupt_sent = False
+                if old_tid:
+                    try:
+                        interrupt_task(turn.account, old_tid)
+                    except Exception:                      # noqa: BLE001
+                        pass
+                turn.ids.clear()
+                turn.prefix = None
+                turn.next_role = "user"
+                turn.last_calls = []
+                turn.pending = set()
+                turn.finished = False
+                try:
+                    cur = turn._retry_4011_open()
+                except urllib.error.HTTPError as exc:
+                    raw = b""
+                    try:
+                        raw = exc.read(64 * 1024)
+                    except Exception:                      # noqa: BLE001
+                        pass
+                    finally:
+                        try:
+                            exc.close()
+                        except Exception:                  # noqa: BLE001
+                            pass
+                    obj = {}
+                    try:
+                        obj = json.loads(raw.decode("utf-8", "replace"))
+                    except Exception:                      # noqa: BLE001
+                        obj = {}
+                    code2 = obj.get("code") if isinstance(obj, dict) else None
+                    msg2 = (obj.get("message") if isinstance(obj, dict) else "") or raw[:200].decode("utf-8", "replace")
+                    if code2 not in (None, 0, "0"):
+                        raise AgentV3RemoteError(code2, str(msg2)[:300]) from exc
+                    raise AgentV3RemoteError(exc.code, str(msg2)[:300]) from exc
+                restarted = True
+                break
+            yield event, data
+        if not restarted:
+            return
+
+
+def _history_step(data):
+    """Read only the protocol markers, never infer a step from generated prose."""
+    try:
+        history = data["history_data"]
+        if isinstance(history, str):
+            history = json.loads(history)
+        messages = history["messages"]
+        if isinstance(messages, str):
+            messages = json.loads(messages)
+        message, = messages["raw_messages"]
+        calls = message.get("tool_calls") or []
+        if not isinstance(calls, list) or not all(isinstance(c, dict) for c in calls):
+            raise ValueError
+        return history.get("history_id"), message
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None, {}
+
+
+def _visible_events(resp, turn, has_tools):
+    """Separate Trae's discovery step from the assistant's client-facing turn.
+
+    ToolSearch and dispatch share an agent_run_id. Their identifying history
+    arrives *after* the thought deltas. Hold just a short preamble when the
+    provider emits step history. Long answers resume incremental delivery.
+    """
+    pending = []
+    hold = False
+    chars = visible = 0
+    for event, data in _turn_events(resp, turn):
+        if has_tools and isinstance(data, dict) and data.get("parent_agent_run_id"):
+            if turn:
+                turn.prefix = None
+            if event in ("history", "thought", "tool_call", "message", "output"):
+                continue
+        if has_tools and event == "history":
+            history_id, message = _history_step(data)
+            if turn:
+                turn.observe(history_id, message)
+            role = message.get("role")
+            calls = message.get("tool_calls") or []
+            names = [c["function_call"].get("name") if isinstance(c.get("function_call"), dict)
+                     else None for c in calls]
+            if role == "assistant" and names and all(n == "ToolSearch" for n in names):
+                pending.clear()
+            elif role == "assistant" and "DeferExecuteTool" in names:
+                # Keep client-facing progress, not the dispatcher's reasoning.
+                pending = [("thought", {"thought": item.get("thought")})
+                           for _, item in pending if item.get("thought")]
+            yield from pending
+            pending.clear()
+            hold = role in ("user", "tool")
+            chars = visible = 0
+            continue
+        if hold and event == "thought" and isinstance(data, dict):
+            if not pending:
+                started = time.monotonic()
+            pending.append((event, data))
+            visible += len(str(data.get("thought") or ""))
+            chars += len(str(data.get("reasoning_content") or ""))
+            if (visible < 160 and chars < 4096 and len(pending) < 1024
+                    and time.monotonic() - started < 2):
+                continue
+            yield from pending
+            pending.clear()
+            hold = False
+            continue
+        if event in ("output", "message", "turn_completion", "done", "chat_done"):
+            yield from pending
+            pending.clear()
+            hold = False
+        yield event, data
 
 
 def _merge_tool_args(fragments):
@@ -1344,15 +1721,21 @@ def _unwrap_tool_call(tool_name, args_obj, allowed_names=None):
     """run_mcp{"server_name","tool_name","args"} -> (real_name, real_args)."""
     name = str(tool_name or "").strip()
     if name == "run_mcp" and isinstance(args_obj, dict):
+        if args_obj.get("server_name") not in (None, "", "client"):
+            return None, {}
         inner = args_obj.get("tool_name") or args_obj.get("name")
         if inner:
             inner_name = str(inner).strip()
-            # Accept either the bare declared name or our "client_<name>"
-            # full_label; ambiguity is resolved against the declared set.
-            if (allowed_names and inner_name not in allowed_names
-                    and inner_name.startswith("client_")
-                    and inner_name[7:] in allowed_names):
-                inner_name = inner_name[7:]
+            if allowed_names and inner_name not in allowed_names:
+                # Older tasks used client_<name> for every tool. An exact
+                # declaration always wins over that legacy interpretation.
+                for reserved in _DISPATCH_TOOLS.intersection(allowed_names):
+                    if inner_name == _tool_label(reserved, allowed_names):
+                        inner_name = reserved
+                        break
+                else:
+                    if inner_name.startswith("client_"):
+                        inner_name = inner_name[7:]
             args = args_obj.get("args")
             if args is None:
                 args = args_obj.get("arguments")
@@ -1364,6 +1747,8 @@ def _unwrap_tool_call(tool_name, args_obj, allowed_names=None):
             if not isinstance(args, dict):
                 args = {}
             return inner_name, args
+    if name in _DISPATCH_TOOLS:
+        return None, {}
     return name, args_obj if isinstance(args_obj, dict) else {}
 
 
@@ -1371,8 +1756,27 @@ def iter_deltas(resp, allowed_names=None):
     """Yield (delta, finish_reason, usage) from a create_agent_task SSE stream.
 
     delta keys mirror the SOLO generator: content / reasoning_content / tool_calls.
+    Only advertise calls to tools offered by the client for this request.
+
+    If the consumer stops early (client disconnect, error, cancellation) while
+    the upstream task has not finished, POST /api/agent/v3/interrupt for the
+    task_id so the account is not left occupied by an abandoned task.
     """
-    allowed = set(allowed_names) if allowed_names else None
+    turn = getattr(resp, "agent_v3_turn", None)
+    try:
+        yield from _iter_deltas_core(resp, allowed_names=allowed_names)
+    finally:
+        if turn is not None:
+            try:
+                turn.interrupt_if_unfinished()
+            except Exception:                          # noqa: BLE001
+                pass
+
+
+def _iter_deltas_core(resp, allowed_names=None):
+    turn = getattr(resp, "agent_v3_turn", None)
+    allowed = turn.allowed if turn else set(allowed_names or ())
+    progress = []
     has_text = False
     tool_slots = {}   # toolcall_id -> {id, agent_run_id, name, fragments}
     tool_order = []
@@ -1381,7 +1785,7 @@ def iter_deltas(resp, allowed_names=None):
     saw_turn_completion = False
     task_completion = None
     first_event = True
-    for event, data in iter_events(resp):
+    for event, data in _visible_events(resp, turn, bool(allowed)):
         if first_event:
             first_event = False
             if not event and isinstance(data, str) and data.lstrip().startswith("{"):
@@ -1416,8 +1820,12 @@ def iter_deltas(resp, allowed_names=None):
                 delta["reasoning_content"] = reasoning
             if isinstance(thought, str) and thought:
                 delta["content"] = thought
+                if turn and turn.prefix:
+                    progress.append(thought)
                 has_text = True
             if delta:
+                if turn:
+                    turn.saw_visible = True
                 yield delta, None, None
             continue
         if event in ("output", "message"):
@@ -1428,8 +1836,12 @@ def iter_deltas(resp, allowed_names=None):
                 delta["reasoning_content"] = reasoning
             if isinstance(text, str) and text:
                 delta["content"] = text
+                if turn and turn.prefix:
+                    progress.append(text)
                 has_text = True
             if delta:
+                if turn:
+                    turn.saw_visible = True
                 yield delta, None, None
             continue
         if event == "tool_call":
@@ -1444,9 +1856,11 @@ def iter_deltas(resp, allowed_names=None):
             if slot is None:
                 slot = {"id": tcid or ("call_" + uuid.uuid4().hex[:24]),
                         "name": name, "agent_run_id": agent_run_id,
-                        "fragments": []}
+                        "fragments": [], "local": True}
                 tool_slots[slot_key] = slot
                 tool_order.append(slot_key)
+            if data.get("require_local_execution") is False:
+                slot["local"] = False
             if name:
                 slot["name"] = name
             if agent_run_id:
@@ -1526,6 +1940,8 @@ def iter_deltas(resp, allowed_names=None):
             continue
         if event == "turn_completion":
             saw_turn_completion = True
+            if turn:
+                turn.finished = True
             if "task_completion" in data:
                 task_completion = bool(data.get("task_completion"))
             reason = data.get("finish_reason") or data.get("stop_reason") or ""
@@ -1537,6 +1953,8 @@ def iter_deltas(resp, allowed_names=None):
             continue
         if event in ("done", "chat_done"):
             saw_turn_completion = True
+            if turn:
+                turn.finished = True
             reason = data.get("finish_reason") or data.get("stop_reason") or ""
             reason = str(reason or "").strip().lower()
             if reason:
@@ -1546,13 +1964,15 @@ def iter_deltas(resp, allowed_names=None):
         # task_created / model_config / agent_status / context_usage / history /
         # metadata / timing_cost / progress_notice: bookkeeping only.
     calls = []
-    for idx, key in enumerate(tool_order):
+    for key in tool_order:
         slot = tool_slots[key]
+        if not slot["local"]:
+            continue
         raw_args = _merge_tool_args(slot["fragments"])
         name, args = _unwrap_tool_call(slot["name"], raw_args, allowed)
-        if not name:
+        if name not in allowed:
             continue
-        calls.append({"index": idx, "id": slot["id"] or ("call_" + uuid.uuid4().hex[:24]),
+        calls.append({"index": len(calls), "id": slot["id"] or ("call_" + uuid.uuid4().hex[:24]),
                       "type": "function",
                       "function": {"name": name,
                                    "arguments": json.dumps(args, ensure_ascii=False)}})
@@ -1568,6 +1988,11 @@ def iter_deltas(resp, allowed_names=None):
             pass
         else:
             finish_reason = "tool_calls"
+        if turn:
+            turn.saw_visible = True
+            turn.finished = True
+        if turn and finish_reason == "tool_calls":
+            turn.save("".join(progress), calls)
         yield {"tool_calls": calls}, None, None
         yield {}, finish_reason, None
         if usage is not None:
@@ -1576,10 +2001,12 @@ def iter_deltas(resp, allowed_names=None):
     if not saw_turn_completion:
         raise AgentV3EmptyResponse("agent-v3 stream ended before turn_completion")
     if not has_text:
+        if tool_order:
+            raise AgentV3EmptyResponse("agent-v3 returned no allowed tool calls or visible content")
         if task_completion is False:
             raise AgentV3EmptyResponse("agent-v3 turn ended with task_completion=false and no content")
         raise AgentV3EmptyResponse("agent-v3 returned empty content")
-    if finish_reason is None:
+    if finish_reason in (None, "tool_calls"):
         finish_reason = "stop"
     yield {}, finish_reason, None
     if usage is not None:

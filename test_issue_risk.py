@@ -333,14 +333,17 @@ class ProviderRiskTests(unittest.TestCase):
                     self.transport.assert_called_once()
                     self.assert_first_only(4015)
 
-    def test_buffered_solo_http_4011_is_terminal(self):
+    def test_buffered_solo_http_4011_is_terminal_after_v3_refusal(self):
         upstream = http_error(429, {"code": 4011, "message": SECRET})
-        with patch.object(P, "_open_solo_chat", side_effect=upstream):
+        with patch.object(P, "_open_solo_chat", side_effect=upstream) as legacy, \
+                patch.object(P, "_trae_agent_v3_chat", side_effect=P.ProviderRateLimit()) as fallback:
             with self.assertRaises(P.ProviderRateLimit) as caught:
                 P.trae_solo_chat(
                     self.first,
                     {"model": "deepseek-v4.1-flash", "messages": MESSAGES},
                 )
+        legacy.assert_called_once()
+        fallback.assert_called_once()
         self.assertEqual(caught.exception.provider_code, 4011)
         self.assertEqual(caught.exception.status, 429)
 
