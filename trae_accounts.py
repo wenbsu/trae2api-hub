@@ -24,6 +24,7 @@ import datetime
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import re
 import socket
@@ -33,6 +34,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+import trae_errors
 from trae_account_types import ENTERPRISE_UNSUPPORTED_MESSAGE, is_enterprise_account
 
 # ---------------------------------------------------------------------------
@@ -541,7 +543,7 @@ def _scrub_secrets(text, *accounts):
             secret = str(secret or "")
             if len(secret) >= 8 and secret in out:
                 out = out.replace(secret, "***%d***" % len(secret))
-    return out
+    return trae_errors.scrub(out)
 
 
 # ---------------------------------------------------------------------------
@@ -1342,6 +1344,14 @@ class RefreshPayload(dict):
         return dict(self)
 
 
+def cooldown_key(model, realm):
+    import trae_catalog
+    name = str(model or "").strip()
+    if realm == "cn":
+        name = name.removesuffix("-solo")
+    return trae_catalog.resolve_upstream_key(name, realm=realm) if name else ""
+
+
 class Account(object):
     """一个 Trae 账号（跨 CN / INTL 同构）。
 
@@ -1425,10 +1435,8 @@ class Account(object):
                             if isinstance(data.get("entitlement"), dict) else None)
         self.usage_updated_at = normalize_epoch(data.get("usage_updated_at"))
         self.extra = data.get("extra") if isinstance(data.get("extra"), dict) else {}
-        # Runtime marker: set on provider 4008, cleared only by a fresh balance
-        # snapshot.  Not persisted: a restarted process still checks the saved
-        # credit snapshot in ready().
-        self.quota_refused_at = 0.0
+        # A restart must not clear a 4008 refusal before a fresh balance snapshot.
+        self.quota_refused_at = float(data.get("quota_refused_at") or 0)
         # 账号级出口（落盘，空 = 走区域兜底 / 直连）
         try:
             self.proxy_own = normalize_proxy(data.get("proxy") or data.get("egress"))
@@ -1436,8 +1444,20 @@ class Account(object):
             self.proxy_own = ""
         self.proxy_source = "account" if self.proxy_own else "none"
 
-        # 运行期状态（不落盘）
         self.model_cooldowns = {}
+        self.model_reasons = {}
+        self.model_failures = {}
+        self._model_lock = threading.RLock()
+        saved = data.get("model_cooldowns")
+        reasons = data.get("model_reasons")
+        now = _now()
+        for key, until in (saved.items() if isinstance(saved, dict) else ()):
+            if not isinstance(until, (int, float)) or not (now < until < math.inf):
+                continue
+            self.model_cooldowns[key] = until
+            reason = reasons.get(key) if isinstance(reasons, dict) else None
+            self.model_reasons[key] = reason if reason in ("unavailable", "model_denied", "queued") else "rate_limited"
+        # 运行期状态（不落盘）
         self.inflight = 0
         self._proxy_effective = ""
         self._lock = threading.RLock()
@@ -1446,8 +1466,18 @@ class Account(object):
         self.directory = directory
 
     # -- 持久化 ----------------------------------------------------------
+    def active_models(self):
+        now = _now()
+        with self._model_lock:
+            return {k: {"until": v, "reason": self.model_reasons.get(k, "rate_limited")}
+                    for k, v in self.model_cooldowns.items() if v > now}
+
     def to_dict(self):
+        active = self.active_models()
         return {
+            "quota_refused_at": self.quota_refused_at,
+            "model_cooldowns": {k: v["until"] for k, v in active.items()},
+            "model_reasons": {k: v["reason"] for k, v in active.items()},
             "uid": self.uid,
             "realm": self.realm,
             "token": self.token,
@@ -1773,7 +1803,7 @@ class Account(object):
     def model_cooling(self, model, now=None):
         if not model:
             return False
-        return self.model_cooldowns.get(str(model), 0.0) > (now or _now())
+        return self.model_cooldowns.get(cooldown_key(model, self.realm), 0.0) > (now or _now())
 
     def in_cooldown(self, now=None):
         now = now or _now()
@@ -1847,7 +1877,11 @@ class Account(object):
         self.breaker_until = 0.0
         self.last_ok_at = int(_now())
         if model:
-            self.model_cooldowns.pop(str(model), None)
+            key = cooldown_key(model, self.realm)
+            with self._model_lock:
+                changed |= self.model_cooldowns.pop(key, None) is not None
+                self.model_reasons.pop(key, None)
+                self.model_failures.pop(key, None)
         if changed:
             self.save()
         return True
@@ -1861,11 +1895,25 @@ class Account(object):
         """
         now = _now()
         msg = _scrub_secrets(message, self)[:500]
-        self.fails += 1
         self.last_error = msg
         self.last_error_at = int(now)
         code = int(code) if str(code or "").strip().isdigit() else code
 
+        if model and code in (429, 4011, 10605, 4023, "model_denied"):
+            key = cooldown_key(model, self.realm)
+            reason = {4023: "unavailable", "model_denied": "model_denied",
+                      10605: "queued"}.get(code, "rate_limited")
+            default = 300 if reason in trae_errors.MODEL_ONLY else COOLDOWN_RATE
+            window = float(cooldown if cooldown is not None else default)
+            with self._model_lock:
+                until = max(self.model_cooldowns.get(key, 0), now + window)
+                self.model_cooldowns[key] = until
+                self.model_reasons[key] = reason
+                self.model_failures[key] = self.model_failures.get(key, 0) + 1
+            if persist:
+                self.save()
+            return until - now
+        self.fails += 1
         if code in (1001, 401, 403):
             window = float(breaker if breaker is not None else BREAKER_AUTH)
             self.breaker_until = max(self.breaker_until, now + window)
@@ -1887,8 +1935,6 @@ class Account(object):
             self.cooldown_until = max(self.cooldown_until, now + window)
             seconds = window
         elif code == 4023:
-            if model:
-                self.model_cooldowns[str(model)] = now + float(cooldown or 300)
             seconds = float(cooldown or 0)
         else:
             if cooldown is not None:
@@ -1908,7 +1954,10 @@ class Account(object):
         self.fails = 0
         self.cooldown_until = 0.0
         self.breaker_until = 0.0
-        self.model_cooldowns = {}
+        with self._model_lock:
+            self.model_cooldowns.clear()
+            self.model_reasons.clear()
+            self.model_failures.clear()
         self.save()
 
     # -- 刷新（委托 trae_client，轮换原子回写）----------------------------
@@ -2216,6 +2265,7 @@ class Account(object):
             "creditsUpdatedIso": (iso_utc(self.usage_updated_at)
                                   if self.usage_updated_at else ""),
             "creditsRefreshState": "idle",
+            "modelCooldowns": self.active_models(),
             "quotaRefused": bool(self.quota_refused_at),
             "file": os.path.basename(self.path or ""),
         }
@@ -3271,7 +3321,7 @@ def _safe_uid(uid):
 # ---------------------------------------------------------------------------
 EXPORT_FORMAT = "trae-accounts"
 EXPORT_VERSION = 1
-_RUNTIME_FIELDS = ("path", "model_cooldowns", "inflight")
+_RUNTIME_FIELDS = ("path", "model_cooldowns", "model_reasons", "quota_refused_at", "inflight")
 
 
 def account_to_export(account):

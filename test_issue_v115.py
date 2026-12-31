@@ -234,21 +234,22 @@ class Issue42AgentV3Tests(unittest.TestCase):
             list(V.iter_deltas(stream))
         interrupt.assert_not_called()
 
-    def test_repeated_4011_escalates_account_cooldown(self):
+    def test_repeated_4011_escalates_model_cooldown(self):
         with tempfile.TemporaryDirectory() as tmp:
             acc = A.Account({"uid": "1000000000000001", "realm": "cn", "token": "t"}, directory=tmp)
             acc.fails = 0
             with mock.patch.object(P, "log"):
                 P._note_provider_terminal(acc, P.ProviderRateLimit(), "glm-5.3")
-                first_cd = acc.cooldown_until - time.time()
+                first_cd = acc.model_cooldowns["glm-5.3"] - time.time()
                 self.assertGreater(first_cd, 50)
                 self.assertLess(first_cd, 70)
-                acc.cooldown_until = 0.0
+                self.assertEqual(acc.cooldown_until, 0)
                 P._note_provider_terminal(acc, P.ProviderRateLimit(), "glm-5.3")
-                second_cd = acc.cooldown_until - time.time()
+                second_cd = acc.model_cooldowns["glm-5.3"] - time.time()
                 self.assertGreater(second_cd, 100)
                 self.assertLess(second_cd, 140)
-            self.assertEqual(acc.fails, 2)
+            self.assertEqual(acc.model_failures["glm-5.3"], 2)
+            self.assertEqual(acc.fails, 0)
 
 
 class Issue41FallbackWrapperTests(unittest.TestCase):

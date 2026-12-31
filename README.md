@@ -1,7 +1,7 @@
 # Trae2API-Hub — 国际版、国内版双区多账号网关中枢
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Release-v1.8.2-2496ED?style=flat-square" alt="Version 1.8.2">
+  <img src="https://img.shields.io/badge/Release-v1.16.0-2496ED?style=flat-square" alt="Version 1.16.0">
   <img src="https://img.shields.io/badge/Python-3.11+-blue.svg?style=flat-square" alt="Python">
   <img src="https://img.shields.io/badge/API-OpenAI_Compatible-412991?style=flat-square" alt="OpenAI API">
   <img src="https://img.shields.io/badge/Dual_Realm-CN_%26_Intl-0DBD8B?style=flat-square" alt="Dual Realm">
@@ -460,6 +460,18 @@ CN 的 SOLO/Agent 模型通过纯 HTTP 通道执行：
 - `Step-5-Preview` 仍可作为 `Step-5` 的旧名称使用。
 
 网关能识别 32 个国内版模型。实际可用性还取决于账号权限、冷却状态和上游是否仍提供该模型。面板探测使用对应的请求通道，结果单独显示在 `probe` 字段中。
+
+#### 账号模型可用性与错误排查
+
+在「模型自动探测」窗口查看账号模型矩阵。账号用尾号和短标识区分，悬停可查看结果来源、时间或冷却截止时间。矩阵展示最近 24 小时的实际请求与主动探测结果，当前冷却优先显示。未探测、历史失败和当前冷却是不同状态。
+
+- 默认探测沿用每个区域、每个模型选择一个账号的方式。「逐账号探测」会对每个可用组合发起一次最小请求，可能产生费用，默认关闭。已有的成功结果缓存 24 小时。
+- 管理接口 `GET /models/matrix` 返回账号维度结果。`POST /models/probe` 传入 `{"per_account":true,"scope":"current","limit":10}` 可将本轮待探测组合限制为 10 个。原 `/models/health` 中的区域汇总仍可读取。
+- 429、4011 和上游排队按账号与规范模型名冷却。明确的模型无权限或模型不存在暂时禁用该组合。额度耗尽、登录失效和风控仍按账号处理。账号文件保留未过期冷却，调度时忽略已过期记录。清除账号错误会同时清除模型冷却。
+- 排查 403 时可用 JSON 响应头 `X-Request-Id` 搜索网关日志。错误流水包含 `upstream_code`、`error_type`、`transport`、`retry_count` 和账号摘要。没有明确业务原因的 403 记为 `forbidden`，不会因此禁用账号或轮换重试。上下文错误、内容拒绝和参数错误仅影响该次请求。
+- 升级时同步部署 `trae_errors.py` 和其余运行文件。旧账号和探测文件无需手动迁移。历史日志不会自动重新脱敏。
+
+#### 模型名称与权限
 
 三个入口均支持模型显示名、上游名称及 `-solo` 后缀。带锁的 `GLM-5.4`、
 `MiniMax-M4-Highspeed`、`Kimi-K3.1-Pro-Highspeed`、`Kimi-K3.1-Pro` 和

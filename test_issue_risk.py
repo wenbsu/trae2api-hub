@@ -30,6 +30,29 @@ def http_error(status, payload):
     return HTTPError("https://fixture.invalid/", status, "fixture", {}, io.BytesIO(body))
 
 
+class V5HTTPErrorTests(unittest.TestCase):
+    def test_cached_403_preserves_detail(self):
+        payload = {"code": 5100013, "message": "context scope"}
+        exc = http_error(403, payload)
+        self.addCleanup(exc.close)
+        P.trae_v5._peek_http_error_body(exc)
+        with patch.object(P, "_open_v5_chat", side_effect=exc), \
+                patch.object(P.trae_accounts, "ensure_personal_account"), \
+                self.assertRaises(P.UpstreamStatus) as caught:
+            P._trae_v5_chat(None, PAYLOAD, "minimax-m4")
+        self.assertEqual(caught.exception.status, 403)
+        self.assertEqual(json.loads(caught.exception.detail), payload)
+
+    def test_cached_403_maps_nested_refusal(self):
+        exc = http_error(403, {"error": {"code": 4019, "message": SECRET}})
+        self.addCleanup(exc.close)
+        P.trae_v5._peek_http_error_body(exc)
+        terminal = P._terminal_provider_from_http_error(exc)
+        self.assertIsInstance(terminal, P.ProviderRisk)
+        self.assertEqual(terminal.provider_code, 4019)
+        self.assertNotIn(SECRET, terminal.detail)
+
+
 class FixturePool:
     def __init__(self, first, second):
         self.accounts = [first, second]
@@ -110,6 +133,7 @@ class ProviderRiskTests(unittest.TestCase):
         self.now = P.trae_accounts._now()
         mock(P, "log")
         mock(P, "record_usage")
+        mock(P.trae_probe, "observe")
         self.record_error = mock(P, "record_error")
         self.sleep = mock(P.time, "sleep")
         self.refresh = mock(P, "trae_refresh_account", return_value=False)
@@ -231,7 +255,7 @@ class ProviderRiskTests(unittest.TestCase):
         self.assertTrue(error.fp.closed)
         self.assert_first_only(4019)
 
-    def test_auth_false_positives_still_refresh_and_rotate(self):
+    def test_only_explicit_auth_refreshes_and_rotates(self):
         for status, body in (
             (401, {"code": 1001, "message": "reference 4019 and risk_control"}),
             (403, {"code": "40150", "message": "unusual activity, reference 14019"}),
@@ -240,6 +264,15 @@ class ProviderRiskTests(unittest.TestCase):
             with self.subTest(body=body):
                 self.reset_pool()
                 self.refresh.return_value = True
+                if status == 403:
+                    self.transport.side_effect = http_error(status, body)
+                    with self.assertRaises(P.UpstreamStatus) as caught:
+                        self.open()
+                    self.assertEqual(caught.exception.status, 403)
+                    self.refresh.assert_not_called()
+                    self.transport.assert_called_once()
+                    self.assertEqual(self.first.breaker_until, 0)
+                    continue
                 self.transport.side_effect = [http_error(status, body), http_error(status, body),
                                               io.BytesIO(event("done"))]
                 response, account, _ = self.open()
@@ -433,8 +466,12 @@ class ProviderRiskTests(unittest.TestCase):
     def assert_cooled(self, account, code, handshake=False):
         """A wall-hitting account is cooled, never rotated and never disabled."""
         self.assertTrue(account.enabled)
-        self.assertEqual(account.cooldown_until,
-                         self.now + P._TERMINAL_COOLDOWN[code])
+        if code == 4011:
+            self.assertEqual(account.cooldown_until, 0)
+            self.assertEqual(account.model_cooldowns[P.trae_accounts.cooldown_key(MODEL, account.realm)],
+                             self.now + P._TERMINAL_COOLDOWN[code])
+        else:
+            self.assertEqual(account.cooldown_until, self.now + P._TERMINAL_COOLDOWN[code])
         self.assertEqual(account.breaker_until, 0)
         self.assertIn(str(code), account.last_error)
         self.assertNotIn(SECRET, account.last_error)
@@ -493,7 +530,8 @@ class ProviderRiskTests(unittest.TestCase):
                 upstream.close()
                 self.assertIs(account, self.second)
                 self.assertEqual(self.transport.call_count, 2)
-                self.assertEqual(self.first.cooldown_until, self.now + 60)
+                self.assertEqual(self.first.cooldown_until, 0)
+                self.assertTrue(self.first.model_cooling(MODEL, self.now))
         self.assertTrue(P.should_retry_envelope(P.UpstreamStatus(429, "temporary throttle"), False, 0))
 
     def test_local_quota_guard_still_blocks_before_transport(self):

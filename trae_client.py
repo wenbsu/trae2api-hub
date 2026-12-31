@@ -48,6 +48,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+import trae_errors
 import trae_fingerprint
 
 __all__ = [
@@ -464,7 +465,12 @@ def _http_error(exc):
                 upstream_msg = inner
         if upstream_msg:
             message = str(upstream_msg)
-    return UpstreamError(code, message, status, payload=payload)
+    _, effective = trae_errors.classify(status, text)
+    if effective is not None and code in (status, None, 0, "0", "403", "429"):
+        code = effective
+    delay = trae_errors.retry_seconds(text, getattr(exc, "headers", None), 0)
+    return UpstreamError(code, trae_errors.scrub(message), status, payload=payload,
+                         retry_after=delay or None)
 
 
 def _network_error(hosts, exc):
@@ -484,11 +490,11 @@ ERROR_KIND_HINTS = {
     "network": "网络或上游 5xx：退避重试（换备选主机也在此类）",
     "unknown": "未归类错误：记录 code/status/原文后人工判定",
 }
-_AUTH_CODES = {1001, 401, 403}
+_AUTH_CODES = {1001, 401}
 _PARAM_CODES = {4001, 400}
 _RISK_CODES = {4015, 4019, 9074}
 _MODEL_CODES = {4023, 3003}
-_RATE_CODES = {429}
+_RATE_CODES = {429, 10605}
 _NETWORK_CODES = {"network", "timeout", "idle_timeout", "connection", "bad_json",
                   "http_error", "remote_disconnected"}
 _AUTH_NAMES = {"auth", "unauthorized", "forbidden", "no_token",
@@ -552,6 +558,15 @@ def classify_error(exc_or_code):
         status_number = int(status) if status is not None else None
     except (TypeError, ValueError):
         status_number = None
+    category, _ = trae_errors.classify(status_number or numeric, message, numeric)
+    if numeric not in _RISK_CODES and category in (
+            "quota", "rate_limited", "queued", "model_denied", "forbidden",
+            "content_policy", "context_scope"):
+        kind = {"quota": "quota", "rate_limited": "rate", "queued": "rate",
+                "model_denied": "model",
+                "forbidden": "forbidden"}.get(category, "param")
+        return {"kind": kind, "retryable": kind == "rate" and numeric != 4011,
+                "hint": ERROR_KIND_HINTS.get(kind, "上游拒绝，请检查额度或访问权限")}
     if numeric in _RISK_CODES:
         return {"kind": "risk", "retryable": False, "hint": ERROR_KIND_HINTS["risk"]}
     if numeric in _AUTH_CODES:

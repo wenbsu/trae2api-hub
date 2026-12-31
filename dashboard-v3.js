@@ -427,7 +427,9 @@
 
   function probeStatusLabel(status){
     return ({ok:'可用', risk_control:'风控', unavailable:'不可用', auth:'鉴权失败',
-             rate_limited:'限流', no_account:'无账号', error:'失败'})[status] || status || '未知';
+             rate_limited:'限流', queued:'排队', forbidden:'上游拒绝', model_denied:'无模型权限',
+             context_scope:'上下文错误', quota:'额度耗尽', invalid_request:'参数错误',
+             content_policy:'内容策略', no_account:'无账号', error:'失败'})[status] || status || '未知';
   }
   function renderDiscoveryLine(){
     const el=$('modelDiscoveryLine');
@@ -477,11 +479,15 @@
       + '<div class="probe-controls">'
       + '<select id="probeScope"><option value="current">当前区域</option><option value="all">双区合并</option></select>'
       + '<label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--dim)"><input type="checkbox" id="probeForce"> 忽略 24h 缓存</label>'
+      + '<label class="hint"><input type="checkbox" id="probeEach"> 逐账号探测（额外消耗额度）</label>'
       + '<button class="primary" id="btnProbeStart" type="button">开始探测</button>'
       + '<span id="probeJobHint" class="hint" style="margin-left:auto"></span>'
       + '</div>'
       + '<div class="probe-progress"><div id="probeBar"></div></div>'
       + '<div class="hint" style="margin-top:7px;font-size:10.5px">探测会消耗账号额度；INTL 风控账号会记录为 risk_control，不伪造可用。</div>'
+      + '<details id="matrixDetails" open><summary>账号模型可用性 · 最近 24 小时</summary>'
+      + '<div class="hint">账号显示尾号和短标识。— 表示暂无近期结果，悬停查看来源和时间。</div>'
+      + '<div id="accountMatrix" class="table-wrap" style="max-height:230px;overflow:auto"></div></details>'
       + '<div id="probeSummary" class="hint" style="margin:10px 0"></div>'
       + '<div class="table-wrap" style="max-height:360px;overflow:auto"><table><thead><tr>'
       + '<th style="text-align:left">模型</th><th style="width:70px">区域</th><th style="width:90px">状态</th><th style="width:90px">耗时</th><th style="text-align:left">说明</th>'
@@ -492,8 +498,37 @@
     const start=$('btnProbeStart');
     if(start) start.addEventListener('click', startProbe);
   }
+  async function refreshMatrix(){
+    const target=$('accountMatrix');
+    if(!target) return;
+    try {
+      const data=await get('/models/matrix');
+      const rows=data.rows||[];
+      const now=Date.now()/1000;
+      target.innerHTML=['cn','intl'].map(region=>{
+        const accounts=rows.filter(a=>a.realm===region);
+        if(!accounts.length) return '';
+        const models=new Set((data.models||[]).filter(m=>m.realm===region).map(m=>m.key));
+        accounts.forEach(a=>Object.keys(a.models).forEach(k=>models.add(k)));
+        const header=accounts.map(a=>'<th>'+esc(a.label)+(a.enabled?'':'（已禁用）')+'</th>').join('');
+        const body=Array.from(models).sort().map(key=>{
+          const cells=accounts.map(a=>{
+            const c=a.models[key];
+            if(!c||c.stale) return '<td>—</td>';
+            const until=c.until?new Date(c.until*1000).toLocaleString():'';
+            const title=until?'冷却至 '+until:(c.source==='probe'?'主动探测':'实际请求')+' · '+new Date(c.at*1000).toLocaleString();
+            const label=probeStatusLabel(c.status)+(until?' '+Math.max(0,Math.ceil(c.until-now))+'s':'');
+            return '<td title="'+esc(title)+'"><span class="badge '+(c.status==='ok'?'ok':until?'warn':'bad')+'">'+esc(label)+'</span></td>';
+          }).join('');
+          return '<tr><th style="text-align:left">'+esc(key)+'</th>'+cells+'</tr>';
+        }).join('');
+        return '<table style="white-space:nowrap"><thead style="position:sticky;top:0;background:var(--bg)"><tr><th>'+(region==='cn'?'国内':'国际')+'</th>'+header+'</tr></thead><tbody>'+body+'</tbody></table>';
+      }).join('')||'<div class="empty">暂无账号</div>';
+    } catch(e){ target.textContent='矩阵加载失败，请重新打开探测面板'; }
+  }
   function openProbeModal(){
     ensureProbeModal();
+    refreshMatrix();
     const modal=$('probeModal');
     if(modal) modal.classList.add('show');
     if(state.probe&&state.probe.job) renderProbeJob(state.probe.job);
@@ -507,7 +542,7 @@
     const scope=($('probeScope')&&$('probeScope').value)||'current';
     const force=!!($('probeForce')&&$('probeForce').checked);
     try{
-      const r=await postJSON('/models/probe',{scope:scope,limit:0,force:force});
+      const r=await postJSON('/models/probe',{scope:scope,limit:0,force:force,per_account:!!$('probeEach').checked});
       if(!r.started && r.reason==='already running') toast('已有探测任务在运行','warn');
       else toast('模型探测已启动','ok');
       if(r.job) renderProbeJob(r.job);
@@ -519,7 +554,7 @@
     if(probeTimer) return;
     const tick=async()=>{
       const r=await get('/models/probe/status');
-      if(r&&r.job){ state.probe=r; renderProbeJob(r.job); if(r.job.state!=='running'){ clearInterval(probeTimer); probeTimer=null; state.loaded.models=false; loadModelsPage(true); } }
+      if(r&&r.job){ state.probe=r; renderProbeJob(r.job); if(!['running','starting'].includes(r.job.state)){ refreshMatrix(); clearInterval(probeTimer); probeTimer=null; state.loaded.models=false; loadModelsPage(true); } }
       else { clearInterval(probeTimer); probeTimer=null; }
     };
     probeTimer=setInterval(tick,900);
@@ -539,7 +574,7 @@
     const rows=(job.results||[]).slice().reverse();
     if(!rows.length){ tbody.innerHTML='<tr><td colspan="5" class="empty">'+(job.state==='running'?'等待第一个结果…':'尚未探测')+'</td></tr>'; return; }
     tbody.innerHTML=rows.map(r=>'<tr>'
-      + '<td style="text-align:left"><b>'+esc(r.model)+'</b></td>'
+      + '<td style="text-align:left"><b>'+esc(r.model)+'</b>'+ (r.account?' · '+esc(r.account):'')+'</td>'
       + '<td>'+(r.realm==='cn'?'国内':'国际')+'</td>'
       + '<td><span class="badge '+(r.ok?'ok':((r.status==='risk_control')?'warn':'bad'))+'">'+esc(probeStatusLabel(r.status))+'</span></td>'
       + '<td>'+(r.elapsed_ms?((r.elapsed_ms/1000).toFixed(2)+'s'):'—')+'</td>'
