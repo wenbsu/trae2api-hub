@@ -1867,6 +1867,13 @@ class Account(object):
         return float(snap.get("remain") or 0.0)
 
     # -- 失败治理 --------------------------------------------------------
+    def note_model_completion(self, model):
+        """Reset the streak only after output succeeds, preserving concurrent refusals."""
+        key = cooldown_key(model, self.realm)
+        with self._model_lock:
+            if self.model_cooldowns.get(key, 0) <= _now():
+                self.model_failures.pop(key, None)
+
     def note_success(self, model=None):
         changed = bool(self.fails or self.last_error or self.cooldown_until
                        or self.breaker_until or self.last_error_at)
@@ -2363,6 +2370,17 @@ def _default_log(message, level=None):
         pass
 
 
+class SlotBusy(Exception):
+    """A local admission timeout, never an upstream failure."""
+
+
+def _bounded_ms(name, default, maximum):
+    try:
+        return min(maximum, max(0, int(os.environ.get(name, default)))) / 1000
+    except ValueError:
+        return default / 1000
+
+
 class AccountPool(object):
     """双区账号池：realm 选号 / 会话粘性 / 加权轮转 / 冷却熔断 / 并发闸门。"""
 
@@ -2374,6 +2392,11 @@ class AccountPool(object):
         self.log = log or _default_log
         self.accounts = []
         self._lock = threading.RLock()
+        self._capacity = threading.Condition(self._lock)
+        self._waiters = {}
+        self._leases = {}
+        self.queue_timeout = _bounded_ms("TRAE_QUEUE_TIMEOUT_MS", 1500, 10000)
+        self.queue_limit = 64
         self._oauth_manager = None
         self.affinity = SessionAffinity()
         self._weights = {}
@@ -2636,18 +2659,77 @@ class AccountPool(object):
 
     # -- 并发闸门 --------------------------------------------------------
     def _saturated(self, account):
-        return self.max_inflight > 0 and account.inflight >= self.max_inflight
+        # Reloading the account file can replace the object during a stream.
+        used = max(account.inflight, self._leases.get(account.uid, 0))
+        return self.max_inflight > 0 and used >= self.max_inflight
+
+    def reserve(self, realm, model, session_key=None, exclude=(), target=None, wait=True):
+        """Select and reserve under the same lock. Wait only on occupied slots."""
+        excluded = set(exclude)
+        key = (realm, cooldown_key(model, realm).casefold(), getattr(target, "uid", None))
+        deadline = time.monotonic() + (self.queue_timeout if wait else 0)
+        ticket = object()
+        with self._capacity:
+            line = self._waiters.setdefault(key, [])
+            try:
+                while True:
+                    if ticket in line and time.monotonic() >= deadline:
+                        raise SlotBusy()
+                    if not line or line[0] is ticket:
+                        if target is not None:
+                            if target.uid in excluded or target.realm != realm or not target.ready(model=model):
+                                return None
+                            chosen = None if self._saturated(target) else self._apply_egress(target)
+                        else:
+                            chosen = self.pick(realm=realm, model=model, session_key=session_key,
+                                               exclude=excluded)
+                        if chosen is not None:
+                            chosen.add_inflight()
+                            self._leases[chosen.uid] = self._leases.get(chosen.uid, 0) + 1
+                            return chosen
+                        if target is None and not any(
+                                a.uid not in excluded and a.ready(model=model) and self._saturated(a)
+                                for a in self.by_realm(realm)):
+                            return None
+                    left = deadline - time.monotonic()
+                    if left <= 0 or not wait:
+                        raise SlotBusy()
+                    if ticket not in line:
+                        if sum(map(len, self._waiters.values())) >= self.queue_limit:
+                            raise SlotBusy()
+                        line.append(ticket)
+                    self._capacity.wait(left)
+            finally:
+                if ticket in line:
+                    line.remove(ticket)
+                    self._capacity.notify_all()
+                if not line:
+                    self._waiters.pop(key, None)
+
+    def release_reserved(self, account):
+        with self._capacity:
+            account.release_inflight()
+            left = self._leases.get(account.uid, 0) - 1
+            if left > 0:
+                self._leases[account.uid] = left
+            else:
+                self._leases.pop(account.uid, None)
+            self._capacity.notify_all()
 
     @contextlib.contextmanager
     def slot(self, account):
         """占用一个并发槽（异常安全）。"""
         if account is None:
             raise AccountError("slot() 需要账号对象")
-        account.add_inflight()
+        with self._capacity:
+            if self._saturated(account):
+                raise SlotBusy()
+            account.add_inflight()
+            self._leases[account.uid] = self._leases.get(account.uid, 0) + 1
         try:
             yield account
         finally:
-            account.release_inflight()
+            self.release_reserved(account)
 
     # -- 出口代理 --------------------------------------------------------
     def _load_proxy_config(self, proxies):

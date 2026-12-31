@@ -364,9 +364,11 @@ class ProviderRiskTests(unittest.TestCase):
                     self.assertEqual((outcome["status"], outcome["code"]), (403, 4015))
                     self.assertNotIn(SECRET, outcome["error"])
                     self.transport.assert_called_once()
-                    self.assert_first_only(4015)
+                    self.assert_risk(4015, self.second)
+                    self.assertEqual(self.first.to_dict(), self.first_before)
+                    self.assertEqual(self.pool.picked, [])
 
-    def test_buffered_solo_http_4011_is_terminal_after_v3_refusal(self):
+    def test_buffered_solo_http_4011_stops_before_fallback(self):
         upstream = http_error(429, {"code": 4011, "message": SECRET})
         with patch.object(P, "_open_solo_chat", side_effect=upstream) as legacy, \
                 patch.object(P, "_trae_agent_v3_chat", side_effect=P.ProviderRateLimit()) as fallback:
@@ -376,7 +378,7 @@ class ProviderRiskTests(unittest.TestCase):
                     {"model": "deepseek-v4.1-flash", "messages": MESSAGES},
                 )
         legacy.assert_called_once()
-        fallback.assert_called_once()
+        fallback.assert_not_called()
         self.assertEqual(caught.exception.provider_code, 4011)
         self.assertEqual(caught.exception.status, 429)
 
@@ -520,19 +522,18 @@ class ProviderRiskTests(unittest.TestCase):
                 self.assert_cooled(self.second, 4008)
                 P.record_usage.assert_not_called()
 
-    def test_ordinary_429_is_still_retryable_not_upstream_quota(self):
+    def test_ordinary_429_stops_without_rotating_or_marking_quota(self):
         for message in ("temporary throttle", "temporary throttle; reference 14008"):
             with self.subTest(message=message):
                 self.reset_pool()
                 self.transport.side_effect = [http_error(429, {"code": 429, "message": message}),
                                               io.BytesIO(event("done"))]
-                upstream, account, _ = self.open()
-                upstream.close()
-                self.assertIs(account, self.second)
-                self.assertEqual(self.transport.call_count, 2)
+                with self.assertRaises(P.RateLimited):
+                    self.open()
+                self.assertEqual(self.transport.call_count, 1)
                 self.assertEqual(self.first.cooldown_until, 0)
                 self.assertTrue(self.first.model_cooling(MODEL, self.now))
-        self.assertTrue(P.should_retry_envelope(P.UpstreamStatus(429, "temporary throttle"), False, 0))
+        self.assertFalse(P.should_retry_envelope(P.UpstreamStatus(429, "temporary throttle"), False, 0))
 
     def test_local_quota_guard_still_blocks_before_transport(self):
         self.pool.guard_result = (False, "quota_exceeded", "fixture quota guard")

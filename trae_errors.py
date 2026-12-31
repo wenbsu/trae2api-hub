@@ -105,5 +105,23 @@ def retry_seconds(detail="", headers=None, default=60):
             return max(1, min(86400, int(parsedate_to_datetime(value).timestamp() - time.time() + 1)))
         except (ValueError, TypeError, OverflowError):
             pass
+    if isinstance(detail, dict):
+        for row in (detail, detail.get("error")):
+            if isinstance(row, dict):
+                for name in ("retry_after", "retryAfterSeconds"):
+                    value = str(row.get(name, ""))
+                    if re.fullmatch(r"[0-9]{1,9}", value):
+                        return max(1, min(86400, int(value)))
     match = re.search(r'(?i)\bretry(?:AfterSeconds|_after)["\s:=]+(\d{1,9})\b', str(detail))
     return max(1, min(86400, int(match[1]))) if match else default
+
+
+def reason_4011(message, status=None):
+    low = str(message or "").lower()
+    if "access_rejected" in low or "u002" in low:
+        return "gateway_rejected"
+    if str(status) == "429" or "rate limit" in low or "too many requests" in low:
+        return "rate_limited"
+    if "conversation_busy" in low or "conversation is busy" in low:
+        return "conversation_busy"
+    return "unknown_4011"

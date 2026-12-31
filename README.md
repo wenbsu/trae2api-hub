@@ -1,7 +1,7 @@
 # Trae2API-Hub — 国际版、国内版双区多账号网关中枢
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Release-v1.16.0-2496ED?style=flat-square" alt="Version 1.16.0">
+  <img src="https://img.shields.io/badge/Release-v1.17.0-2496ED?style=flat-square" alt="Version 1.17.0">
   <img src="https://img.shields.io/badge/Python-3.11+-blue.svg?style=flat-square" alt="Python">
   <img src="https://img.shields.io/badge/API-OpenAI_Compatible-412991?style=flat-square" alt="OpenAI API">
   <img src="https://img.shields.io/badge/Dual_Realm-CN_%26_Intl-0DBD8B?style=flat-square" alt="Dual Realm">
@@ -469,7 +469,33 @@ CN 的 SOLO/Agent 模型通过纯 HTTP 通道执行：
 - 管理接口 `GET /models/matrix` 返回账号维度结果。`POST /models/probe` 传入 `{"per_account":true,"scope":"current","limit":10}` 可将本轮待探测组合限制为 10 个。原 `/models/health` 中的区域汇总仍可读取。
 - 429、4011 和上游排队按账号与规范模型名冷却。明确的模型无权限或模型不存在暂时禁用该组合。额度耗尽、登录失效和风控仍按账号处理。账号文件保留未过期冷却，调度时忽略已过期记录。清除账号错误会同时清除模型冷却。
 - 排查 403 时可用 JSON 响应头 `X-Request-Id` 搜索网关日志。错误流水包含 `upstream_code`、`error_type`、`transport`、`retry_count` 和账号摘要。没有明确业务原因的 403 记为 `forbidden`，不会因此禁用账号或轮换重试。上下文错误、内容拒绝和参数错误仅影响该次请求。
-- 升级时同步部署 `trae_errors.py` 和其余运行文件。旧账号和探测文件无需手动迁移。历史日志不会自动重新脱敏。
+- 升级时同步部署 `trae_errors.py`、`trae_breaker.py` 和其余运行文件。旧账号和探测文件无需手动迁移。历史日志不会自动重新脱敏。
+
+#### 4011 与 429 保护
+
+所有 Trae 模型共用以下规则。普通上游 429 和明确的网关拒绝会结束本次请求。请按响应头 `Retry-After` 等待，避免客户端并行重发。额度耗尽（4008）、排队（10605）和本地配额限制单独处理，均不计入联合熔断。
+
+- 首次限流后，同一区域、同一模型的新请求暂时串行放行。成功后解除限制。窗口内达到不同账号阈值时暂停该模型，别名合并统计。
+- 同一区域内至少两个模型各有两个或更多账号受限，且去重账号总数达到阈值时，暂停该区域。另一地区独立运行。
+- 暂停期结束后只放行一次恢复请求，成功即恢复，再次限流则延长暂停时间。上游要求更长等待时以其为准。保护状态在当前进程内共享，重启清空，账号原有冷却仍保留。
+- 管理面板的模型页和 `GET /models/discovery` 的 `probe.breakers` 显示暂停范围、账号数和剩余秒数。日志中的 `upstream_status` 为上游状态，`phase` 区分 HTTP 和 SSE。4011 分为 `gateway_rejected`、`rate_limited`、`conversation_busy` 和 `unknown_4011`。只有明确会话占用且还没有输出时，Agent-v3 才会重建一次会话。
+
+| 环境变量 | 默认值 | 用途 |
+|---|---:|---|
+| `TRAE_MAX_INFLIGHT` | 2 | 每账号最大在途请求数，0 表示不限 |
+| `TRAE_QUEUE_TIMEOUT_MS` | 1500 | 账号满载时最长排队毫秒数，0 表示不排队，最大 10000 |
+| `TRAE_4011_RECOVERY_GAP_MS` | 150 | 熔断恢复后首批请求的间隔毫秒数，范围 1 到 500 |
+| `TRAE_4011_WINDOW` | 60 | 统计窗口（秒） |
+| `TRAE_4011_DISTINCT_ACCOUNTS` | 3 | 不同账号数阈值 |
+| `TRAE_4011_BREAKER_SECONDS` | 60 | 首次暂停时间（秒） |
+| `TRAE_4011_BREAKER_MAX_SECONDS` | 900 | 本地指数退避上限（秒） |
+
+#### 并发、探测与会话恢复
+
+- 选号时预占并发槽，连接建立、读取、重试和关闭均计入。仅当可用账号都满载时排队，同一区域同一规范模型按到达顺序等待。每个进程最多等待 64 个请求。队满或等待超时返回 429 和 `Retry-After: 1`，不计入上游熔断。
+- 模型探测、定时巡检、账号测试及分组测试遵守同一熔断策略。探测不会排队，目标账号不可用时不会改用其他账号。恢复请求成功后，接下来的请求最多错开四个间隔。
+- Agent-v3 检测到流提前结束或客户端断开时尝试取消未完成任务。若取消未获确认，后续同账号、同模型、同调用方的该会话将使用新的会话标识，保留一小时，不重放失败请求。正常限流或网关拒绝不会触发这项恢复。
+- 旧 SOLO 回落到 Agent-v3 后，只有完整返回有效内容或工具调用才保存该账号和模型的通道偏好。偏好默认保留 3600 秒，可用 `TRAE_SOLO_V3_FALLBACK_TTL` 调整。
 
 #### 模型名称与权限
 

@@ -30,6 +30,7 @@ trae_client 存在时优先使用它（协议客户端），缺失时回落到�
     python trae_proxy.py --api-key sk-local  # require a bearer token
 """
 import argparse
+import contextlib
 import base64
 import hashlib
 import http.client
@@ -57,6 +58,7 @@ import subprocess
 
 import trae_accounts
 import trae_errors
+from trae_breaker import ModelBreaker
 import math
 import trae_agent_v3
 import trae_agents
@@ -96,7 +98,7 @@ except Exception:                           # ImportError / 语法错误都回�
 
 TRAE_CLIENT_SOURCE = "trae_client" if _trae_client is not None else "embedded"
 
-VERSION = "1.16.0"
+VERSION = "1.17.0"
 
 
 def _version_from_git_tag(root=None):
@@ -295,6 +297,7 @@ def _agent_v3_effort(payload, model_key):
 
 _AGENT_V3_CONV_LOCK = threading.Lock()
 _AGENT_V3_CONV_SALTS = {}
+_AGENT_V3_ABANDONED = {}
 
 
 def _agent_v3_conv_key(session_scope, explicit_session, payload):
@@ -331,17 +334,46 @@ def _build_agent_v3_body(account, payload, model_key, session_scope="",
                          explicit_session=None):
     """Build the create_agent_task body, uploading current-turn images as account."""
     scope = _agent_v3_effective_scope(session_scope, explicit_session, payload)
+    uid = account.get("uid") if isinstance(account, dict) else getattr(account, "uid", "")
+    identity = [uid, model_key, _agent_v3_conv_key(session_scope, explicit_session, payload)]
+    recovery_key = hashlib.sha256(json.dumps(identity, default=str).encode()).digest()
+    with _AGENT_V3_CONV_LOCK:
+        stale = _AGENT_V3_ABANDONED.get(recovery_key)
+        if stale and stale[0] < time.monotonic():
+            del _AGENT_V3_ABANDONED[recovery_key]
+            stale = None
+        if stale:
+            scope += "|recovery=" + stale[1]
     turn = trae_agent_v3.ToolTurn()
+
+    def abandoned(cancelled, reason):
+        # Never replay the failed request. Isolate only the next turn of a
+        # confirmed abandoned task, retaining its new identity for follow-ups.
+        if not cancelled and reason in ("disconnect", "incomplete"):
+            with _AGENT_V3_CONV_LOCK:
+                if len(_AGENT_V3_ABANDONED) >= 4096:
+                    _AGENT_V3_ABANDONED.pop(next(iter(_AGENT_V3_ABANDONED)))
+                _AGENT_V3_ABANDONED[recovery_key] = (time.monotonic() + 3600, uuid.uuid4().hex)
+        log("agent-v3 task ended early reason=%s cancelled=%s" % (reason, cancelled),
+            level="WARN", tag="chat")
+
+    turn.on_abandon = abandoned
     body = trae_agent_v3.build_task_body(
         _account_view(account), payload, model_key,
         effort=_agent_v3_effort(payload, model_key),
         session_scope=scope, explicit_session=explicit_session, turn=turn)
 
+    request_ctx = getattr(_request, "ctx", None)
+
     def _rebuild_after_4011():
+        if request_ctx is not None:
+            request_ctx["internal_retries"] = request_ctx.get("internal_retries", 0) + 1
         # Issue #39/#42: a conversation stuck upstream answers 4011 for every
         # task; rotate to a fresh conversation_id before asking again.
         _rotate_agent_v3_conversation(session_scope, explicit_session, payload)
         new_scope = _agent_v3_effective_scope(session_scope, explicit_session, payload)
+        if stale:
+            new_scope += "|recovery=" + stale[1]
         rebuilt = trae_agent_v3.build_task_body(
             _account_view(account), payload, model_key,
             effort=_agent_v3_effort(payload, model_key),
@@ -355,37 +387,41 @@ def _build_agent_v3_body(account, payload, model_key, session_scope="",
 def _agent_v3_delta_stream(resp, allowed_names=None):
     """Map agent-v3 SSE onto the gateway's SOLO-style delta tuples/errors."""
     try:
+        usable = False
         for item in trae_agent_v3.iter_deltas(resp, allowed_names=allowed_names):
+            delta = item[0] or {}
+            if delta.get("content") or delta.get("reasoning_content") or delta.get("tool_calls"):
+                usable = True
             yield item
+        turn = getattr(resp, "agent_v3_turn", None)
+        if usable and turn and turn.finished and getattr(turn, "on_valid_output", None):
+            turn.on_valid_output()
     except trae_agent_v3.AgentV3RemoteError as exc:
-        terminal = _terminal_provider_code(exc.code)
+        cause = exc.__cause__
+        if isinstance(cause, urllib.error.HTTPError):
+            terminal = _terminal_provider_code(exc.code, exc.message, cause.code, "http")
+            if isinstance(terminal, ProviderRateLimit):
+                terminal.retry_after = trae_errors.retry_seconds(exc.message, cause.headers, terminal.retry_after)
+        else:
+            terminal = _terminal_provider_code(exc.code, exc.message, 200)
+            if isinstance(terminal, ProviderRateLimit):
+                terminal.retry_after = exc.retry_after or terminal.retry_after
         if terminal is not None:
             raise terminal from exc
         status, detail, _kind = trae_error_status(exc.code, exc.message)
-        raise UpstreamStatus(status, detail) from exc
+        failure = UpstreamStatus(status, detail)
+        if exc.retry_after:
+            failure.headers = {"Retry-After": str(exc.retry_after)}
+        raise failure from exc
     except trae_agent_v3.AgentV3EmptyResponse as exc:
         raise UpstreamStatus(502, "agent-v3 upstream: %s" % str(exc)[:300]) from exc
 
 
 def _trae_agent_v3_chat(account, payload, model_key, timeout=180,
                         session_scope="", explicit_session=None):
-    """Buffered agent-v3 turn; a pre-output 4011 rotates the conversation id once."""
-    trae_accounts.ensure_personal_account(account)
-    for attempt in range(2):
-        try:
-            return _trae_agent_v3_chat_once(account, payload, model_key,
-                                            timeout=timeout,
-                                            session_scope=session_scope,
-                                            explicit_session=explicit_session)
-        except _AgentV3FinalRateLimit:
-            raise
-        except ProviderRateLimit:
-            if attempt == 0 and _rotate_agent_v3_conversation(
-                    session_scope, explicit_session, payload):
-                log("agent-v3 4011 before output; rotating conversation_id and retrying",
-                    level="WARN", tag="chat")
-                continue
-            raise
+    # _turn_events owns the sole busy-conversation retry, before visible output.
+    return _trae_agent_v3_chat_once(account, payload, model_key, timeout=timeout,
+                                    session_scope=session_scope, explicit_session=explicit_session)
 
 
 def _trae_agent_v3_chat_once(account, payload, model_key, timeout=180,
@@ -410,7 +446,9 @@ def _trae_agent_v3_chat_once(account, payload, model_key, timeout=180,
         detail = trae_errors.scrub(raw.decode("utf-8", "replace"))
         obj = _trae_json_or_none(raw)
         if obj is not None:
-            terminal = _terminal_provider_from_payload(obj)
+            terminal = _terminal_provider_from_payload(obj, code, "http")
+            if isinstance(terminal, ProviderRateLimit):
+                terminal.retry_after = trae_errors.retry_seconds(detail, exc.headers, terminal.retry_after)
             if terminal is not None:
                 raise terminal from exc
             biz = obj.get("code")
@@ -436,12 +474,6 @@ def _trae_agent_v3_chat_once(account, payload, model_key, timeout=180,
                 usage = counts
             if reason:
                 finish = reason
-    except ProviderRateLimit:
-        if getattr(turn, "_4011_retried", False):
-            # The stream already consumed its single rotated-conversation retry
-            # inside _turn_events; do not retry again in the outer wrapper.
-            raise _AgentV3FinalRateLimit() from None
-        raise
     finally:
         try:
             resp.close()
@@ -567,7 +599,7 @@ def _trae_v5_chat(account, payload, model_key, timeout=180,
 # After a pre-output 4011 we retry that account once over agent-v3; on success
 # the account is pinned to agent-v3 for a while (like Magpie's V3_HOLD).
 # ---------------------------------------------------------------------------
-_SOLO_V3_FALLBACK = {}          # uid -> monotonic expiry
+_SOLO_V3_FALLBACK = {}          # (uid, canonical model) -> monotonic expiry
 _SOLO_V3_FALLBACK_LOCK = threading.Lock()
 try:
     _SOLO_V3_FALLBACK_TTL = float(os.environ.get("TRAE_SOLO_V3_FALLBACK_TTL") or 3600)
@@ -585,43 +617,38 @@ def _solo_v3_fallback_eligible(model_key):
     return True
 
 
-def _solo_v3_fallback_active(account):
-    if account is None:
-        return False
+def _fallback_key(account, model):
     uid = str(getattr(account, "uid", "") or "")
-    if not uid:
-        return False
-    now = time.monotonic()
-    with _SOLO_V3_FALLBACK_LOCK:
-        exp = _SOLO_V3_FALLBACK.get(uid, 0.0)
-        if exp and exp <= now:
-            _SOLO_V3_FALLBACK.pop(uid, None)
-            return False
-        return exp > now
+    return uid, trae_accounts.cooldown_key(model, "cn").casefold()
 
 
-def _mark_solo_v3_fallback(account, reason="4011"):
-    if account is None:
-        return False
-    uid = str(getattr(account, "uid", "") or "")
-    if not uid:
-        return False
+def _solo_v3_fallback_active(account, model):
+    key = _fallback_key(account, model)
     with _SOLO_V3_FALLBACK_LOCK:
-        if len(_SOLO_V3_FALLBACK) > 4096:
-            now = time.monotonic()
-            for key in [k for k, v in _SOLO_V3_FALLBACK.items() if v <= now]:
-                _SOLO_V3_FALLBACK.pop(key, None)
-        _SOLO_V3_FALLBACK[uid] = time.monotonic() + _SOLO_V3_FALLBACK_TTL
-    log("account %s pinned to agent-v3 for %.0fs (%s on legacy SOLO)"
-        % (uid[:8], _SOLO_V3_FALLBACK_TTL, reason), level="WARN", tag="chat")
-    return True
+        if _SOLO_V3_FALLBACK.get(key, 0) > time.monotonic():
+            return True
+        _SOLO_V3_FALLBACK.pop(key, None)
+        return False
+
+
+def _mark_solo_v3_fallback(account, model):
+    key = _fallback_key(account, model)
+    if not all(key):
+        return
+    with _SOLO_V3_FALLBACK_LOCK:
+        if len(_SOLO_V3_FALLBACK) >= 4096:
+            _SOLO_V3_FALLBACK.pop(next(iter(_SOLO_V3_FALLBACK)))
+        _SOLO_V3_FALLBACK[key] = time.monotonic() + _SOLO_V3_FALLBACK_TTL
+    log("account %s model %s confirmed agent-v3 for %.0fs"
+        % (trae_accounts.uid_digest(key[0]), key[1], _SOLO_V3_FALLBACK_TTL), tag="chat")
 
 
 def _clear_solo_v3_fallback(account):
-    uid = str(getattr(account, "uid", "") or "") if account is not None else ""
-    if uid:
-        with _SOLO_V3_FALLBACK_LOCK:
-            _SOLO_V3_FALLBACK.pop(uid, None)
+    uid = str(getattr(account, "uid", "") or "")
+    with _SOLO_V3_FALLBACK_LOCK:
+        for key in list(_SOLO_V3_FALLBACK):
+            if key[0] == uid:
+                del _SOLO_V3_FALLBACK[key]
 
 
 def _solo_v3_fallback_open(account, payload, model_key, usage_scope="",
@@ -1114,16 +1141,19 @@ class ProviderRateLimit(TerminalProviderError):
 
     provider_code = 4011
 
-    def __init__(self):
-        super().__init__(429, "Trae 4011: upstream rate limit; wait before retrying.")
-
-
-class _AgentV3FinalRateLimit(ProviderRateLimit):
-    """4011 that already consumed the single rotated-conversation retry."""
-
-    def __init__(self):
-        TerminalProviderError.__init__(
-            self, 429, "Trae 4011: upstream rate limit; wait before retrying.")
+    def __init__(self, message="", status=None, phase="sse"):
+        self.reason = trae_errors.reason_4011(message, status)
+        self.upstream_status = status
+        self.phase = phase
+        self.retry_after = trae_errors.retry_seconds(message, default=0)
+        self.can_fallback = self.reason == "unknown_4011" and phase == "sse" and not self.retry_after
+        detail = {
+            "gateway_rejected": "gateway rejected request; check channel compatibility.",
+            "conversation_busy": "conversation busy.",
+            "unknown_4011": "upstream refusal; cause unknown.",
+            "rate_limited": "upstream rate limit; wait before retrying.",
+        }[self.reason]
+        super().__init__(429, "Trae 4011: " + detail)
 
 
 class ProviderRisk(TerminalProviderError):
@@ -1474,12 +1504,49 @@ def pool_account(pool, uid):
 
 
 _request = threading.local()
+_breaker = ModelBreaker()
+
+
+@contextlib.contextmanager
+def _request_scope():
+    """Background jobs have no HTTP handler to own a half-open trial."""
+    previous = getattr(_request, "ctx", None)
+    ctx = _request.ctx = {"request_id": uuid.uuid4().hex}
+    try:
+        yield ctx
+    finally:
+        for key in ctx.get("breaker_keys", ()):
+            _breaker.finish(key, ctx)
+        if previous is None:
+            del _request.ctx
+        else:
+            _request.ctx = previous
+
+
+def _complete_trial():
+    ctx = getattr(_request, "ctx", None)
+    if ctx is not None:
+        for key in ctx.get("breaker_keys", ()):
+            _breaker.finish(key, ctx, success=True)
+
+
+def _check_breaker(realm, model):
+    ctx = getattr(_request, "ctx", None)
+    if ctx is None:
+        return
+    key = (realm, trae_accounts.cooldown_key(model, realm).casefold())
+    wait = _breaker.admit(key, ctx)
+    if wait:
+        ctx.update(wait=wait, realm=realm)
+        raise RateLimited(None, "model temporarily paused during upstream recovery", wait=wait)
+    ctx.setdefault("breaker_keys", set()).add(key)
 
 
 def _track_attempt(account, realm, transport):
     ctx = getattr(_request, "ctx", None)
     if ctx is not None:
-        ctx.pop("wait", None)
+        for field in ("wait", "reason_4011", "phase", "upstream_status"):
+            ctx.pop(field, None)
         ctx.update(account=account, realm=realm, transport=transport,
                    attempts=ctx.get("attempts", 0) + 1)
 
@@ -1623,7 +1690,14 @@ def record_usage(model, usage, stream=None, elapsed_ms=None, ttft_ms=None,
                 per[k] += fields[k]
         summary = json.loads(json.dumps(_usage))
     _persist_usage(row, summary, "usage persist failed")
-    _observe_request(model, "ok")
+    ctx = getattr(_request, "ctx", None)
+    if ctx is not None and not ctx.get("disconnected"):
+        used = ctx.get("account")
+        if isinstance(used, trae_accounts.Account):
+            used.note_model_completion(model)
+        _complete_trial()
+    if not (ctx or {}).get("disconnected"):
+        _observe_request(model, "ok")
     # Live dashboard credits: coalesce a background balance refresh after the
     # request settles (official usage snapshot updates slightly after billing).
     try:
@@ -1703,13 +1777,17 @@ def record_error(model, status, message, elapsed_ms=None, stream=None,
                         % ", ".join(sorted(kwargs)))
     ctx = getattr(_request, "ctx", None) or {}
     kind, business_code = trae_errors.classify(status, message)
+    if ctx.get("phase") == "queue":
+        kind = "local_queue_busy"
+    if business_code == 4011 and ctx.get("reason_4011"):
+        kind = ctx["reason_4011"]
     message = trae_accounts._scrub_secrets(message, ctx.get("account"))
     request_id = request_id or ctx.get("request_id") or uuid.uuid4().hex
     realm = realm or ctx.get("realm")
     if ctx.get("account"):
         account = trae_accounts.uid_digest(ctx["account"].uid)
         provider = provider or "trae"
-        if kind not in ("invalid_request", "context_scope", "content_policy"):
+        if kind not in ("invalid_request", "context_scope", "content_policy", "local_queue_busy"):
             _observe_request(model, kind)
     row = {
         "at": time.time(),
@@ -1720,6 +1798,10 @@ def record_error(model, status, message, elapsed_ms=None, stream=None,
         "upstream_code": business_code,
         "transport": ctx.get("transport", provider or "unknown"),
         "retry_count": max(0, ctx.get("attempts", 1) - 1),
+        "internal_retries": ctx.get("internal_retries", 0),
+        "upstream_status": ctx.get("upstream_status"),
+        "phase": ctx.get("phase"),
+        "retry_after": ctx.get("wait"),
         "status": status,
         # 保留更完整的上游错误（provider_error 的内层 details 常在 200+ 字节）
         "message": str(message)[:400],
@@ -1748,9 +1830,10 @@ def record_error(model, status, message, elapsed_ms=None, stream=None,
     _persist_usage(row, summary, "error persist failed")
     dur = " %dms" % elapsed_ms if elapsed_ms is not None else ""
     log("request error: model=%s%s status=%s type=%s code=%s realm=%s transport=%s "
-        "account=%s retries=%d request_id=%s msg=%s"
+        "account=%s retries=%d request_id=%s upstream_status=%s phase=%s internal_retries=%d retry_after=%s msg=%s"
         % (model, dur, status, kind, business_code, realm, row["transport"],
-           account or "-", row["retry_count"], request_id, message[:360]),
+           account or "-", row["retry_count"], request_id, row["upstream_status"],
+           row["phase"], row["internal_retries"], row["retry_after"], message[:360]),
         level="ERROR", tag="chat")
     return row
 
@@ -4054,6 +4137,49 @@ def probe_state():
 
 
 def _probe_chat(account, realm, model, messages, **opts):
+    with _request_scope(), _Reservation() as slot:
+        try:
+            _check_breaker(realm, model)
+            if slot.pick(realm, model, target=account, wait=False) is None:
+                raise RateLimited(None, "account unavailable", wait=1)
+        except RateLimited as exc:
+            raise UpstreamStatus(429, exc.detail) from exc
+        _track_attempt(account, realm, "probe")
+        try:
+            result = _probe_chat_once(account, realm, model, messages, **opts)
+            errors = result.get("errors") or []
+            if errors:
+                failure = _terminal_provider_from_payload(errors[0])
+                if failure is not None:
+                    raise failure
+            elif result.get("text"):
+                _complete_trial()
+            return result
+        except TerminalProviderError as exc:
+            _note_provider_terminal(account, exc, model)
+            raise
+        except Exception as exc:
+            code = getattr(exc, "code", None)
+            status = getattr(exc, "status", None) or code
+            detail = getattr(exc, "detail", "") or str(exc)
+            kind, business = trae_errors.classify(status, detail, code)
+            if business == 4011:
+                failure = ProviderRateLimit(detail, status, "http")
+                failure.retry_after = getattr(exc, "retry_after", None) or failure.retry_after
+                _note_provider_terminal(account, failure, model)
+                raise failure from exc
+            headers = getattr(exc, "headers", None)
+            if getattr(exc, "retry_after", None):
+                headers = {"Retry-After": str(exc.retry_after)}
+            _apply_model_error(account, model, kind, detail, headers)
+            raise
+
+
+# Both scheduled tasks and manual probes use the live gateway's pool and breaker.
+trae_probe.gateway_chat = _probe_chat
+
+
+def _probe_chat_once(account, realm, model, messages, **opts):
     if realm != "cn" or not _routed_solo_key(model):
         import trae_client
         return trae_client.chat_once(account, realm=realm, model=model, messages=messages, **opts)
@@ -4158,7 +4284,7 @@ def start_model_probe(scope="current", limit=0, force=False, per_account=False):
 def model_health_summary():
     data = trae_probe.load_health()
     realms = data.get("models") or {}
-    summary = {"updated_at": data.get("updated_at") or 0, "realms": {}}
+    summary = {"updated_at": data.get("updated_at") or 0, "realms": {}, "breakers": _breaker.snapshot()}
     for realm, bucket in realms.items():
         rows = list((bucket or {}).values()) if isinstance(bucket, dict) else []
         summary["realms"][realm] = {
@@ -7610,7 +7736,7 @@ def trae_solo_chat(account, payload, timeout=180, session_scope="",
                                    explicit_session=explicit_session)
     # Issue #41: an account whose legacy llm_utils_chat answers 4011 is pinned
     # to agent-v3 for a while; later turns skip the refused channel entirely.
-    if _solo_v3_fallback_eligible(model) and _solo_v3_fallback_active(account):
+    if _solo_v3_fallback_eligible(model) and _solo_v3_fallback_active(account, model):
         return _trae_agent_v3_chat(account, payload, model, timeout=timeout,
                                    session_scope=session_scope,
                                    explicit_session=explicit_session)
@@ -7618,8 +7744,8 @@ def trae_solo_chat(account, payload, timeout=180, session_scope="",
         return _trae_solo_legacy_chat_once(account, payload, model, timeout=timeout,
                                            session_scope=session_scope,
                                            explicit_session=explicit_session)
-    except ProviderRateLimit:
-        if not _solo_v3_fallback_eligible(model):
+    except ProviderRateLimit as exc:
+        if not exc.can_fallback or not _solo_v3_fallback_eligible(model):
             raise
         log("legacy SOLO 4011 for account %s on '%s'; retrying over agent-v3"
             % (str(getattr(account, "uid", ""))[:8], model), level="WARN", tag="chat")
@@ -7630,7 +7756,8 @@ def trae_solo_chat(account, payload, timeout=180, session_scope="",
                                          explicit_session=explicit_session)
         except Exception:
             raise
-        _mark_solo_v3_fallback(account, reason="4011")
+        if result.get("content") or result.get("reasoning") or result.get("tool_calls"):
+            _mark_solo_v3_fallback(account, model)
         return result
 
 
@@ -7738,6 +7865,76 @@ def trae_exc_code_detail(exc):
 TRAE_CLIENT_FAULT_CODES = (4001, 4023)
 
 
+class _Reservation:
+    """Transfer an acquired slot to a stream or release it on any early exit."""
+    def __init__(self):
+        self.release = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+    def close(self):
+        release, self.release = self.release, None
+        if release:
+            release()
+
+    def pick(self, realm, model, session_key=None, exclude=(), *, target=None, solo=False, wait=True):
+        self.close()
+        pool = POOL
+        if isinstance(pool, trae_accounts.AccountPool):
+            try:
+                account = pool.reserve(realm, model, session_key, exclude, target, wait)
+            except trae_accounts.SlotBusy:
+                ctx = getattr(_request, "ctx", None)
+                if ctx is not None:
+                    ctx.update(phase="queue", wait=1, realm=realm)
+                raise RateLimited(None, "local account queue busy", wait=1, local_queue=True) from None
+            if account is not None:
+                self.release = partial(pool.release_reserved, account)
+        else:
+            # Embedded pools may only implement the original picker API.
+            picker = getattr(pool, "pick" if solo else "pick_for_session", None)
+            account = target if target is not None else (
+                picker(realm=realm, session_key=session_key, exclude=exclude, model=model)
+                if picker else None)
+            if account is not None and hasattr(account, "add_inflight"):
+                account.add_inflight()
+                self.release = account.release_inflight
+        if account is not None:
+            _check_breaker(realm, model)
+            ctx = getattr(_request, "ctx", None)
+            if ctx is not None:
+                key = (realm, trae_accounts.cooldown_key(model, realm).casefold())
+                gap = _breaker.recovery_delay(key)
+                if gap:
+                    time.sleep(gap)
+                    _check_breaker(realm, model)
+        return account
+
+    def transfer(self, resp, account):
+        if self.release is None:
+            return resp
+        wrapped = SlottedResponse(resp, account, self.release)
+        self.release = None
+        return wrapped
+
+
+def _disconnected(response):
+    ctx = getattr(_request, "ctx", None)
+    if ctx is not None:
+        ctx["disconnected"] = True
+    _cancel_unfinished(response)
+
+
+def _cancel_unfinished(response):
+    turn = getattr(response, "agent_v3_turn", None)
+    if isinstance(turn, trae_agent_v3.ToolTurn):
+        turn.interrupt_if_unfinished("disconnect")
+
+
 class SlottedResponse(object):
     """上游响应代理：持有账号并发槽，close 时释放。
 
@@ -7746,10 +7943,12 @@ class SlottedResponse(object):
     with resp / resp.close() / 异常路径都能正确释放。
     """
 
-    def __init__(self, resp, account):
+    def __init__(self, resp, account, release=None):
+        self._closing = False
         self._resp = resp
         self._account = account
-        self._released = False
+        self._release = release or account.release_inflight
+        self._release_lock = threading.Lock()
 
     def __getattr__(self, name):
         return getattr(self._resp, name)
@@ -7765,20 +7964,23 @@ class SlottedResponse(object):
         return False
 
     def release(self):
-        if self._released:
-            return
-        self._released = True
-        try:
-            self._account.release_inflight()
-        except Exception:
-            pass
+        with self._release_lock:
+            release, self._release = self._release, None
+        if release:
+            release()
 
     def close(self):
-        self.release()
+        with self._release_lock:
+            if self._closing:
+                return
+            self._closing = True
         try:
+            _cancel_unfinished(self._resp)
             self._resp.close()
         except Exception:
             pass
+        finally:
+            self.release()
 
     @property
     def closed(self):
@@ -7815,7 +8017,7 @@ class _SoloV3FallbackResponse(object):
             head.append(raw)
             if s.startswith("data:"):
                 obj = _trae_json_or_none(s[5:].strip())
-                if isinstance(obj, dict) and str(obj.get("code")) == "4011":
+                if getattr(_terminal_provider_from_payload(obj), "can_fallback", False):
                     refused = True
                 break
         if refused:
@@ -8080,6 +8282,7 @@ def trae_refresh_account(account, realm=None, force=False):
 
 # ---- 上游错误码映射（PROTOCOL §六 / §11.4）--------------------------------
 TRAE_ERROR_MAP = {
+    429: (429, "rate_limited"),
     1001: (401, "auth"),             # 鉴权失败 -> 刷新 token / 换号
     4001: (400, "invalid_request"),  # 参数非法 -> 直接回客户端，不重试
     3003: (502, "prompt_pipeline"),
@@ -8121,23 +8324,34 @@ def _provider_risk_code(code):
     return None
 
 
-def _terminal_provider_code(code):
+def _terminal_provider_code(code, message="", status=None, phase="sse"):
     if (type(code) is int and code == 4008) or code == "4008":
         return ProviderQuota()
     if (type(code) is int and code == 4011) or code == "4011":
-        return ProviderRateLimit()
+        return ProviderRateLimit(message, status, phase)
     risk_code = _provider_risk_code(code)
     return ProviderRisk(risk_code) if risk_code is not None else None
 
 
-def _terminal_provider_from_payload(payload):
+def _terminal_provider_from_payload(payload, status=200, phase="sse"):
     if not isinstance(payload, dict):
         return None
     code = payload.get("code")
     error = payload.get("error")
     if isinstance(error, dict) and code in (None, "", "0", 0, 403, "403", 429, "429"):
         code = error.get("code") or code
-    return _terminal_provider_code(code)
+    inner = error.get("message") if isinstance(error, dict) else error
+    message = inner or payload.get("message") or payload.get("msg") or ""
+    if phase == "sse" and str(code) == "429":
+        failure = UpstreamStatus(429, "Trae 429: upstream rate limit")
+        failure.headers = {"Retry-After": str(trae_errors.retry_seconds(payload))}
+        return failure
+    terminal = _terminal_provider_code(code, message, status, phase)
+    if isinstance(terminal, ProviderRateLimit):
+        terminal.retry_after = trae_errors.retry_seconds(payload, default=terminal.retry_after)
+        if terminal.retry_after:
+            terminal.can_fallback = False
+    return terminal
 
 
 def _terminal_provider_from_http_error(exc):
@@ -8168,7 +8382,7 @@ def _terminal_provider_from_http_error(exc):
             pass
     else:
         detail = getattr(exc, "trae_detail", "") or ""
-    terminal = _terminal_provider_from_payload(_trae_json_or_none(raw)) if raw else None
+    terminal = _terminal_provider_from_payload(_trae_json_or_none(raw), exc.code, "http") if raw else None
     if terminal is None:
         low = detail.lower()
         if "exceeded the quota" in low or '"code":4008' in low or '"code": 4008' in low or '"code":"4008"' in low:
@@ -8176,9 +8390,9 @@ def _terminal_provider_from_http_error(exc):
         elif "rate limit" in low and (int(getattr(exc, "code", 0) or 0) == 429):
             # HTTP 429 from Trae can be 4008 or 4011; only mark 4011 when explicit.
             if "4011" in detail:
-                terminal = ProviderRateLimit()
+                terminal = ProviderRateLimit(detail, exc.code, "http")
     if isinstance(terminal, ProviderRateLimit):
-        terminal.retry_after = trae_errors.retry_seconds(detail, exc.headers, 0)
+        terminal.retry_after = trae_errors.retry_seconds(detail, exc.headers, terminal.retry_after)
     if terminal is not None:
         exc.trae_terminal = terminal
     return terminal
@@ -8749,7 +8963,8 @@ def _trae_parts(content, tool_calls=None):
 class RateLimited(Exception):
     """Upstream throttled this request (429 / 频控)。"""
 
-    def __init__(self, http_error=None, detail="", wait=60):
+    def __init__(self, http_error=None, detail="", wait=60, local_queue=False):
+        self.local_queue = local_queue
         self.http_error = http_error
         self.detail = trae_errors.scrub(detail)
         self.wait = max(1, int(wait or 60))
@@ -9035,7 +9250,7 @@ def _upstream_status_message(exc):
         if isinstance(exc, ProviderRisk):
             kind = "risk_control"
         elif isinstance(exc, ProviderRateLimit):
-            kind = "rate_limited"
+            kind = "rate_limited" if exc.reason == "unknown_4011" else exc.reason
         else:
             kind = "quota_exceeded"
         return exc.detail, kind
@@ -9077,7 +9292,7 @@ def _note_provider_terminal(account, exc, model):
     """Record account state for a terminal business refusal; never rotate."""
     if account is None:
         return
-    _observe_request(model, trae_errors.classify(exc.status, exc.detail, exc.provider_code)[0])
+    _observe_request(model, getattr(exc, "reason", None) or trae_errors.classify(exc.status, exc.detail, exc.provider_code)[0])
     if isinstance(exc, ProviderRisk):
         _note_provider_risk(account, exc, model)
         return
@@ -9094,9 +9309,17 @@ def _note_provider_terminal(account, exc, model):
         fails = getattr(account, "model_failures", {}).get(key, 0)
         cooldown = max(getattr(exc, "retry_after", 0),
                        min(900, int(cooldown * (2 ** min(fails, 4)))))
-        if getattr(_request, "ctx", None) is not None:
-            _request.ctx["wait"] = cooldown
-    label = "rate limited" if code == 4011 else "quota exhausted"
+        ctx = getattr(_request, "ctx", None)
+        if ctx is not None:
+            gate_key = (getattr(account, "realm", "cn"), key.casefold())
+            wait = 0
+            if exc.reason != "conversation_busy":
+                wait = _breaker.refuse(gate_key, account.uid, exc.reason, exc.retry_after)
+            ctx.update(wait=max(wait, cooldown), reason_4011=exc.reason,
+                       upstream_status=exc.upstream_status, phase=exc.phase)
+        label = exc.reason
+    else:
+        label = "quota exhausted"
     try:
         note("Trae %s: %s" % (code, label), code=code, model=model,
              cooldown=cooldown)
@@ -9121,12 +9344,22 @@ def _apply_model_error(account, model, kind, detail, headers=None):
             account.note_error("upstream " + kind, code=code, model=model, cooldown=seconds)
         except OSError as exc:
             log("model cooldown save failed: %s" % type(exc).__name__, level="WARN", tag="chat")
-    if getattr(_request, "ctx", None) is not None:
-        _request.ctx["wait"] = seconds
+    ctx = getattr(_request, "ctx", None)
+    if ctx is not None:
+        if kind == "rate_limited" and getattr(account, "uid", None):
+            realm = getattr(account, "realm", "cn")
+            key = (realm, trae_accounts.cooldown_key(model, realm).casefold())
+            seconds = max(seconds, _breaker.refuse(key, account.uid, kind, seconds))
+        ctx["wait"] = seconds
+    return seconds
 
 
 def _solo_error_status(account, model, status, detail, headers=None):
     kind, _ = trae_errors.classify(status, detail)
+    ctx = getattr(_request, "ctx", None)
+    if ctx is not None and kind == "rate_limited":
+        sse = str(detail).lower().startswith(("trae 429", "v5 error 429", "solo error 429"))
+        ctx.update(upstream_status=200 if sse else status, phase="sse" if sse else "http")
     _apply_model_error(account, model, kind, detail, headers)
     return 429 if kind == "queued" else _to_int_status(status)
 
@@ -9165,7 +9398,10 @@ def _handle_envelope_account_cooldown(account, exc, model=None, session_key=None
     # 否则双区池里本区域唯一账号会被当成多号池，冷却不压 3s。
     total = _realm_ready_total(getattr(account, "realm", "") or "", model)
     if kind in ("rate_limited", "queued"):
-        _apply_model_error(account, model, kind, detail)
+        ctx = getattr(_request, "ctx", None)
+        if ctx is not None:
+            ctx.update(upstream_status=200, phase="sse")
+        _apply_model_error(account, model, kind, detail, getattr(exc, "headers", None))
         return
     if status_int in (401, 403):
         dead = trae_accounts.session_dead(detail)
@@ -9224,7 +9460,9 @@ def should_retry_envelope(exc, emitted_bytes, attempt):
     kind, _ = trae_errors.classify(status_int, detail)
     if kind in trae_errors.REQUEST_ONLY | trae_errors.MODEL_ONLY or kind == "risk_control":
         return False
-    if status_int in (401, 403, 429):
+    if status_int == 429 or kind in ("rate_limited", "queued"):
+        return isinstance(exc, ProviderQuota)
+    if status_int in (401, 403):
         return True
     return _is_transient_upstream(status_int, detail)
 
@@ -9255,6 +9493,8 @@ def aggregate_with_envelope_retry(resp, payload, session_key, realm, model,
                     "(try %d/%d), reopening upstream"
                     % (exc.status, model, attempt + 1,
                        TRANSIENT_MAX_RETRIES + 1), level="WARN", tag="chat")
+                if isinstance(cur, SlottedResponse):
+                    cur.close()
                 time.sleep(attempt + 1)
                 try:
                     new_resp, account, _ = opener(
@@ -9280,6 +9520,8 @@ def aggregate_with_envelope_retry(resp, payload, session_key, realm, model,
                     "%s - reopening upstream"
                     % (model, attempt + 1, TRANSIENT_MAX_RETRIES + 1,
                        str(exc)[:120]), level="WARN", tag="chat")
+                if isinstance(cur, SlottedResponse):
+                    cur.close()
                 time.sleep(attempt + 1)
                 try:
                     new_resp, account, _ = opener(
@@ -9360,7 +9602,15 @@ def pool_guard(account, model, realm, tokens=0):
 
 
 def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None, *,
-                     solo_model=None, session_scope=None):
+                  solo_model=None, session_scope=None, target_account=None):
+    scope = _request_scope() if getattr(_request, "ctx", None) is None else contextlib.nullcontext()
+    with scope, _Reservation() as slot:
+        return _open_reserved(slot, payload, session_key, target_realm, usage_ctx,
+                              solo_model, session_scope, target_account)
+
+
+def _open_reserved(slot, payload, session_key, target_realm, usage_ctx,
+                   solo_model, session_scope, target_account):
     """构造 Trae 请求体并打开上游 SSE。返回 (resp, account, body_bytes)。
 
     usage_ctx：可选**出参** dict，回填推理档位审计信息（effort_requested =
@@ -9370,7 +9620,7 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None, 
       · 1001 / HTTP 401/403：先刷新 token 原地重试一次，仍失败 -> breaker 换号
       · 4001 / 4023        ：客户端参数 / 模型名问题 -> 立即失败，不换号不重试
       · 4015 / 4019        ：上游拒绝 -> 只冷却命中账号，终止当前请求
-      · 429                ：模型粒度频控 -> 冷却换号
+      · 429                ：模型粒度频控 -> 冷却并返回等待时间
       · 5xx / 传输抖动     ：同账号快速重试（1s/2s），仍失败短冷却换号
     HTTP 200 + event:error 形态由 iter_inner_sse 抛 UpstreamStatus，交给
     _handle_envelope_account_cooldown / should_retry_envelope 处理。
@@ -9449,20 +9699,25 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None, 
         # each other onto one upstream account.
         session_key = (session_scope, session_key)
 
+    _check_breaker(realm, model)
     total = _realm_ready_total(realm, model)
     tried = set()
     guard_hit = None
     last_code = 0
     last_detail = ""
-    last_429_detail = ""
-    saw_429 = False
     saw_quota = False
     waited_cool = False
 
+    default_agent_v3 = agent_v3
     for _ in range(total + 2):
-        account = POOL.pick_for_session(realm=realm, session_key=session_key,
-                                        exclude=tried, model=model) if POOL else None
+        agent_v3 = default_agent_v3
+        if target_account is not None and tried:
+            break
+        account = slot.pick(realm, model, session_key, tried, target=target_account,
+                            wait=target_account is None)
         if account is None:
+            if target_account is not None:
+                raise RateLimited(None, "target account unavailable", wait=retry_after_seconds(model, realm))
             if not waited_cool:
                 wait = _short_error_cooldown_wait(realm, model, exclude=tried)
                 if wait > 0:
@@ -9493,7 +9748,7 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None, 
 
         if (solo_model and not agent_v3 and not v5
                 and _solo_v3_fallback_eligible(model_key)
-                and _solo_v3_fallback_active(account)):
+                and _solo_v3_fallback_active(account, model_key)):
             # Issue #41: this account's legacy SOLO channel is known to answer
             # 4011; go straight to agent-v3 for it (magpie V3_HOLD behaviour).
             agent_v3 = True
@@ -9539,12 +9794,20 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None, 
                     resp = _open_solo_chat(account, body_bytes, timeout=180)
                     if _solo_v3_fallback_eligible(model_key):
                         def _v3_fallback(_acc=account, _mk=model_key):
-                            _mark_solo_v3_fallback(_acc, reason="4011")
+                            _track_attempt(_acc, realm, "agent-v3")
                             _b, _turn = _build_agent_v3_body(
                                 _acc, payload, _mk, session_scope=_scope_id,
                                 explicit_session=_raw_explicit)
                             _raw = json.dumps(_b, ensure_ascii=False).encode("utf-8")
-                            _fresh = _turn.open(_account_view(_acc), _raw, timeout=180)
+                            try:
+                                _fresh = _turn.open(_account_view(_acc), _raw, timeout=180)
+                            except urllib.error.HTTPError as exc:
+                                refusal = _terminal_provider_from_http_error(exc)
+                                exc.close()
+                                if refusal is not None:
+                                    raise refusal from exc
+                                raise UpstreamStatus(exc.code, "agent-v3 HTTP %s" % exc.code) from exc
+                            _turn.on_valid_output = partial(_mark_solo_v3_fallback, _acc, _mk)
                             if usage_ctx is not None:
                                 usage_ctx["solo_transport"] = "agent_v3"
                                 usage_ctx["effort"] = (_b.get("reasoning_effort_level")
@@ -9577,9 +9840,10 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None, 
             except Exception as exc:
                 exc_obj = exc
                 if isinstance(exc, getattr(_trae_client, "UpstreamError", ())):
-                    terminal = _terminal_provider_code(exc.code) or _terminal_provider_from_payload(exc.payload)
+                    terminal = (_terminal_provider_from_payload(exc.payload, exc.status, "http")
+                                or _terminal_provider_code(exc.code, exc.message, exc.status, "http"))
                     if isinstance(terminal, ProviderRateLimit):
-                        terminal.retry_after = exc.retry_after or 0
+                        terminal.retry_after = exc.retry_after or terminal.retry_after
                 code, detail = trae_exc_code_detail(exc)
 
             if terminal is not None:
@@ -9643,8 +9907,13 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None, 
             break
 
         if resp is not None:
-            account.note_success(model=model)
-            return trae_hold_slot(account, resp), account, body_bytes
+            # HTTP 200 only confirms the handshake. SSE can still carry 4011.
+            try:
+                account.note_success(model=None)
+            except Exception:
+                resp.close()
+                raise
+            return slot.transfer(resp, account), account, body_bytes
 
         # 4008 was already recorded and unbound above. Do not also throttle
         # this model or reuse the previous account's error classification.
@@ -9668,14 +9937,15 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None, 
             headers = getattr(exc_obj, "headers", None)
             if getattr(exc_obj, "retry_after", None):
                 headers = {"Retry-After": str(exc_obj.retry_after)}
-            _apply_model_error(account, model, kind, detail, headers)
+            ctx = getattr(_request, "ctx", None)
+            if ctx is not None:
+                ctx.update(upstream_status=getattr(exc_obj, "status", None) or code, phase="http")
+            wait = _apply_model_error(account, model, kind, detail, headers)
             log("account %s throttled on '%s' (429)"
                 % (account.uid[:8], model), level="WARN", tag="chat")
             if session_key and POOL:
                 POOL.affinity.unbind(session_key)
-            saw_429 = True
-            last_429_detail = detail
-            continue
+            raise RateLimited(None, detail, wait=wait)
         if code in (401, 403):
             dead = trae_accounts.session_dead(detail)
             account.note_error("HTTP %s: %s" % (code, detail[:120]),
@@ -9718,9 +9988,6 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None, 
         raise ProviderQuota()
     if guard_hit is not None:
         raise QuotaBlocked(guard_hit[0], guard_hit[1])
-    if saw_429:
-        raise RateLimited(None, last_429_detail,
-                          wait=retry_after_seconds(model, realm))
     if last_code:
         raise UpstreamStatus(last_code, last_detail or "upstream failed")
     throttled, wait = realm_model_throttled(realm, model)
@@ -11308,11 +11575,14 @@ class Handler(BaseHTTPRequestHandler):
     def _rate_limited(self, exc):
         """429 with Retry-After, so clients back off instead of hammering."""
         wait = max(1, int(getattr(exc, "wait", 60) or 60))
+        message = "upstream rate limit reached for this model; retry in %ds" % wait
+        if getattr(exc, "local_queue", False):
+            message = "local account queue busy; retry in %ds" % wait
+        elif getattr(exc, "detail", ""):
+            message += " - " + exc.detail[:200]
         body = json.dumps({
             "error": {
-                "message": ("upstream rate limit reached for this model; "
-                            "retry in %ds" % wait)
-                + ((" - " + exc.detail[:200]) if getattr(exc, "detail", "") else ""),
+                "message": message,
                 "type": "rate_limit_error",
                 "code": 429,
                 "retry_after": wait,
@@ -11756,6 +12026,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"ok": True, "job": value})
         return self._error(404, "not found")
 
+    @_request_scope()
     def _admin_test_account(self, account):
         realm = acc_realm(account)
         model = _probe_model_for_realm(realm)
@@ -11766,7 +12037,7 @@ class Handler(BaseHTTPRequestHandler):
                 else open_upstream
             response, used, _ = opener({"model": model, "max_tokens": 32,
                 "messages": [{"role": "user", "content": "hi"}]},
-                target_realm=realm)
+                target_realm=realm, target_account=account)
             holder = {"solo_model": solo_key} if solo_key else None
             with response:
                 try:
@@ -11774,7 +12045,14 @@ class Handler(BaseHTTPRequestHandler):
                 except TerminalProviderError as exc:
                     _note_provider_terminal(used, exc, model)
                     raise
+                except UpstreamStatus as exc:
+                    _handle_envelope_account_cooldown(used, exc, model)
+                    raise
+            _complete_trial()
             return {"ok": True, "model": model, "elapsed_ms": int((time.time()-started)*1000)}
+        except RateLimited as exc:
+            return {"ok": False, "model": model, "status": 429, "retry_after": exc.wait,
+                    "error": exc.detail}
         except TerminalProviderError as exc:
             return {"ok": False, "model": model, "status": exc.status,
                     "code": exc.provider_code, "error": exc.detail}
@@ -12741,7 +13019,10 @@ class Handler(BaseHTTPRequestHandler):
         last_exc = None
         while True:
             try:
-                return self._handle_agent_solo_attempt(payload, tried)
+                with _Reservation() as slot:
+                    return self._handle_agent_solo_attempt(payload, tried, slot)
+            except RateLimited as exc:
+                return self._rate_limited(exc)
             except _SoloQuotaRetry as retry:
                 last_exc = retry.exc
                 if not POOL or len(tried) >= len(getattr(POOL, "accounts", []) or []):
@@ -12755,7 +13036,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(429, {"error": {"message": msg,
                                                    "type": kind, "code": 4008}})
 
-    def _handle_agent_solo_attempt(self, payload, tried):
+    def _handle_agent_solo_attempt(self, payload, tried, slot):
         model = str(payload.get("model") or "deepseek-v4.1-flash")
         # SOLO is a CN transport: every SOLO model is CN-only, not just the two
         # agent-only ones. Honor an explicit/key-bound realm consistently with
@@ -12788,8 +13069,8 @@ class Handler(BaseHTTPRequestHandler):
             _prefix = derive_affinity_key(payload.get("messages"))
             if _prefix:
                 session_key = ("solo-pfx", usage_scope, _prefix)
-        account = POOL.pick(realm="cn", session_key=session_key,
-                            model=model, exclude=tried) if POOL else None
+        _check_breaker("cn", model)
+        account = slot.pick("cn", model, session_key, tried, solo=True)
         if not account or account.uid in tried:
             if tried:
                 raise ProviderQuota()
@@ -12806,7 +13087,7 @@ class Handler(BaseHTTPRequestHandler):
         model_key = solo_key or model
         use_agent_v3 = _agent_v3_enabled(model_key)
         use_v5 = (not use_agent_v3) and _v5_enabled(model_key)
-        if (not use_agent_v3 and not use_v5) and _solo_v3_fallback_active(account):
+        if (not use_agent_v3 and not use_v5) and _solo_v3_fallback_active(account, model_key):
             use_agent_v3 = True
         _track_attempt(account, "cn", "agent-v3" if use_agent_v3 else "v5" if use_v5 else "solo")
         if payload.get("stream") and str(getattr(self, "path", "")).split("?", 1)[0] in (
@@ -12830,25 +13111,7 @@ class Handler(BaseHTTPRequestHandler):
                                                  session_scope=usage_scope,
                                                  explicit_session=raw_session_key),
                                       ensure_ascii=False).encode("utf-8")
-                    try:
-                        upstream = _open_solo_chat(account, body, 180)
-                    except urllib.error.HTTPError as _exc:
-                        _term = _terminal_provider_from_http_error(_exc)
-                        if (isinstance(_term, ProviderRateLimit)
-                                and _solo_v3_fallback_eligible(model_key)):
-                            # Issue #41: legacy llm_utils_chat can refuse with an
-                            # HTTP-level 4011 too; pin account and use agent-v3.
-                            _mark_solo_v3_fallback(account, reason="4011")
-                            use_agent_v3 = True
-                            _track_attempt(account, "cn", "agent-v3")
-                            body_obj, turn = _build_agent_v3_body(
-                                account, payload, model_key, session_scope=usage_scope,
-                                explicit_session=raw_session_key)
-                            body = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
-                            upstream = turn.open(_account_view(account), body, timeout=180)
-                        else:
-                            raise
-                upstream = trae_hold_slot(account, upstream)
+                    upstream = _open_solo_chat(account, body, 180)
             except ProviderQuota as exc:
                 _note_provider_terminal(account, exc, model)
                 record_error(model, 429, exc.detail,
@@ -12865,7 +13128,7 @@ class Handler(BaseHTTPRequestHandler):
                     _unbind_pool_session(session_key)
                     raise _SoloQuotaRetry(terminal)
                 if terminal is not None:
-                    if isinstance(terminal, ProviderRateLimit) and use_agent_v3:
+                    if isinstance(terminal, ProviderRateLimit) and terminal.reason == "conversation_busy" and use_agent_v3:
                         # Next request uses a fresh conversation_id (issue #39).
                         _rotate_agent_v3_conversation(usage_scope, raw_session_key, payload)
                     _note_provider_terminal(account, terminal, model)
@@ -12936,12 +13199,11 @@ class Handler(BaseHTTPRequestHandler):
             except TerminalProviderError as exc:
                 upstream.close()
                 if (not use_agent_v3 and not use_v5
-                        and isinstance(exc, ProviderRateLimit)):
+                        and isinstance(exc, ProviderRateLimit) and exc.can_fallback):
                     # Issue #41: Trae CN's legacy llm_utils_chat refuses some
                     # healthy accounts with 4011 on every model/function while
                     # the agent task channel still answers them (magpie onV3).
-                    # Pin this account to agent-v3 and retry the same request.
-                    _mark_solo_v3_fallback(account, reason="4011")
+                    # Save the preference only after a completed, usable response.
                     use_agent_v3 = True
                     _track_attempt(account, "cn", "agent-v3")
                     try:
@@ -12950,8 +13212,8 @@ class Handler(BaseHTTPRequestHandler):
                             account, payload, model_key, session_scope=usage_scope,
                             explicit_session=raw_session_key)
                         body = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
-                        upstream = trae_hold_slot(
-                            account, turn.open(_account_view(account), body, timeout=180))
+                        turn.on_valid_output = partial(_mark_solo_v3_fallback, account, model_key)
+                        upstream = turn.open(_account_view(account), body, timeout=180)
                         holder = {"requested_model": model, "solo_model": model_key,
                                   "account": account, "agent_v3_transport": True,
                                   "agent_v3_effort": (body_obj or {}).get(
@@ -12964,6 +13226,16 @@ class Handler(BaseHTTPRequestHandler):
                                      elapsed_ms=int((time.monotonic()-started)*1000))
                         return self._error(502, "Trae SOLO upstream returned no content",
                                            "upstream_error")
+                    except urllib.error.HTTPError as exc2:
+                        upstream.close()
+                        refusal = _terminal_provider_from_http_error(exc2)
+                        exc2.close()
+                        if refusal is not None:
+                            return _http_error(refusal)
+                        detail = getattr(exc2, "trae_detail", "") or "agent-v3 HTTP error"
+                        status = _solo_error_status(account, model, exc2.code, detail, exc2.headers)
+                        record_error(model, status, detail, elapsed_ms=int((time.monotonic()-started)*1000))
+                        return self._error(status, *friendly_upstream_error(status, detail))
                     except TerminalProviderError as exc2:
                         upstream.close()
                         return _http_error(exc2)
@@ -13012,6 +13284,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._sse_write(b"data: [DONE]\n\n")
                 _account_usage()
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                _disconnected(upstream)
                 # Client went away; tokens already produced upstream are still
                 # accounted for, like the raw chat path. Never counted twice.
                 self.close_connection = True
@@ -13019,19 +13292,19 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 status = _to_int_status(getattr(exc, "status", 502))
                 detail = getattr(exc, "detail", None) or str(exc)
-                record_error(model, status, str(detail)[:200],
-                             elapsed_ms=int((time.monotonic()-started)*1000))
                 if isinstance(exc, TerminalProviderError):
                     _note_provider_terminal(account, exc, model)
                     msg, etype = _upstream_status_message(exc)
                     code = exc.provider_code
                 elif isinstance(exc, UpstreamStatus):
-                    _apply_model_error(account, model, trae_errors.classify(status, detail)[0], detail)
+                    _apply_model_error(account, model, trae_errors.classify(status, detail)[0], detail, getattr(exc, "headers", None))
                     msg, etype = friendly_upstream_error(status, detail)
                     code = status
                 else:
                     msg, etype, code = ("Trae SOLO upstream failed: %s" % exc,
                                         "upstream_error", status)
+                record_error(model, status, str(detail)[:200],
+                             elapsed_ms=int((time.monotonic()-started)*1000))
                 try:
                     self._sse_write(("data: " + json.dumps({"error": {
                         "message": msg, "type": etype, "code": code}},
@@ -13040,6 +13313,7 @@ class Handler(BaseHTTPRequestHandler):
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     self.close_connection = True
             finally:
+                _cancel_unfinished(upstream)
                 upstream.close()
                 if begun:
                     # Always write the chunked terminator, even when the client
@@ -13047,13 +13321,6 @@ class Handler(BaseHTTPRequestHandler):
                     # clients (urllib requests does) raise IncompleteRead.
                     self._sse_end()
             return
-        _slot_held = False
-        if hasattr(account, "add_inflight"):
-            try:
-                account.add_inflight()
-                _slot_held = True
-            except Exception:                          # noqa: BLE001
-                _slot_held = False
         try:
             result = trae_solo_chat(account, {**payload, "model": model},
                                     session_scope=usage_scope,
@@ -13088,12 +13355,6 @@ class Handler(BaseHTTPRequestHandler):
                          elapsed_ms=int((time.monotonic()-started)*1000))
             label = "agent-v3" if use_agent_v3 else "Trae SOLO"
             return self._error(502, "%s upstream failed: %s" % (label, exc), "upstream_error")
-        finally:
-            if _slot_held:
-                try:
-                    account.release_inflight()
-                except Exception:                      # noqa: BLE001
-                    pass
         effort_requested = requested_effort(payload)
         if use_agent_v3:
             effort_sent = _agent_v3_effort(payload, model_key)
@@ -13559,7 +13820,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 opener = partial(open_upstream, solo_model=solo_key) if solo_key \
                     else open_upstream
-                resp, acc, _ = opener(test_payload, target_realm=realm)
+                resp, acc, _ = opener(test_payload, target_realm=realm, target_account=account)
                 holder = {"solo_model": solo_key} if solo_key else None
                 with resp:
                     try:
@@ -13568,6 +13829,10 @@ class Handler(BaseHTTPRequestHandler):
                     except TerminalProviderError as exc:
                         _note_provider_terminal(acc, exc, test_model)
                         raise
+                    except UpstreamStatus as exc:
+                        _handle_envelope_account_cooldown(acc, exc, test_model)
+                        raise
+                _complete_trial()
                 wall_ms = int((time.time() - t0) * 1000)
                 choices = chat_obj.get("choices") or []
                 msg = (choices[0].get("message") or {}) if choices else {}
@@ -13575,7 +13840,6 @@ class Handler(BaseHTTPRequestHandler):
                               or "OK").strip()
                 if len(reply_text) > 80:
                     reply_text = reply_text[:77] + "..."
-                account.clear_error()
                 log("account test: uid=%s model=%s wall=%dms ok=True"
                     % (account.uid[:8], test_model, wall_ms), tag="accounts")
                 return self._json(200, {"ok": True, "uid": account.uid,
@@ -13587,6 +13851,9 @@ class Handler(BaseHTTPRequestHandler):
                                         "status": exc.status, "code": exc.provider_code,
                                         "error": exc.detail,
                                         "elapsed_ms": int((time.time() - t0) * 1000)})
+            except UpstreamStatus as exc:
+                return self._json(200, {"ok": False, "uid": account.uid,
+                                        "status": exc.status, "error": trae_errors.scrub(exc.detail)})
             except RateLimited as exc:
                 wall_ms = int((time.time() - t0) * 1000)
                 return self._json(200, {"ok": False, "uid": account.uid,
@@ -13815,6 +14082,7 @@ class Handler(BaseHTTPRequestHandler):
                         self._sse_write(frame)
                 except (BrokenPipeError, ConnectionResetError,
                         ConnectionAbortedError):
+                    _disconnected(upstream)
                     wall = int((time.time() - t_start) * 1000)
                     record_usage(model, holder.get("usage"), stream=True,
                                  elapsed_ms=wall, ttft_ms=first_ms,
@@ -14011,6 +14279,7 @@ class Handler(BaseHTTPRequestHandler):
                             break
                         except (BrokenPipeError, ConnectionResetError,
                                 ConnectionAbortedError):
+                            _disconnected(cur)
                             wall = int((time.time() - t_start) * 1000)
                             record_usage(model, holder.get("usage"), stream=True,
                                          elapsed_ms=wall, ttft_ms=first_ms,
@@ -14034,6 +14303,8 @@ class Handler(BaseHTTPRequestHandler):
                                     % (exc.status, attempts + 1,
                                        TRANSIENT_MAX_RETRIES + 1),
                                     level="WARN", tag="chat")
+                                if isinstance(cur, SlottedResponse):
+                                    cur.close()
                                 time.sleep(attempts)
                                 try:
                                     # 必须用转换后的 chat 请求体重开：原始
@@ -14126,11 +14397,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, result)
 
     def do_POST(self):
-        _request.ctx = {"request_id": uuid.uuid4().hex}
-        try:
+        with _request_scope():
             return self._dispatch_post()
-        finally:
-            del _request.ctx
 
     def _dispatch_post(self):
         self.realm_used = ""
@@ -14463,6 +14731,7 @@ class Handler(BaseHTTPRequestHandler):
                             break
                         except (BrokenPipeError, ConnectionResetError,
                                 ConnectionAbortedError):
+                            _disconnected(cur)
                             # 客户端断开；上游已产出的部分照常记账。
                             wall = int((time.time() - t_start) * 1000)
                             record_usage(model, holder.get("usage"), stream=True,
@@ -14484,6 +14753,8 @@ class Handler(BaseHTTPRequestHandler):
                                     % (exc.status, model, attempts + 1,
                                        TRANSIENT_MAX_RETRIES + 1),
                                     level="WARN", tag="chat")
+                                if isinstance(cur, SlottedResponse):
+                                    cur.close()
                                 time.sleep(attempts)
                                 try:
                                     cur2, account, _ = open_upstream(

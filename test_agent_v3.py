@@ -313,11 +313,12 @@ class FlattenAndBodyTests(unittest.TestCase):
         self.assertEqual(json.loads(server["tools"][0]["input_schema"]),
                          tools[0]["function"]["parameters"])
         self.assertEqual(body["mcp_tool_name"], {"client": ["weather", "calc"]})
-        self.assertEqual(body["available_tool_list"], [])
+        self.assertEqual(body["available_tool_list"], ["client_weather", "client_calc"])
         # tool_choice none strips tools
         body_none = V.build_task_body(ACCOUNT, dict(payload, tool_choice="none"), MODEL,
                                       uploader=lambda *a: "x")
         self.assertEqual(body_none["mcp_tool_list"], [])
+        self.assertEqual(body_none["available_tool_list"], [])
         self.assertEqual(body_none["mcp_tool_name"], {})
         # named tool_choice narrows the declaration
         body_named = V.build_task_body(ACCOUNT, dict(payload, tool_choice={

@@ -547,37 +547,15 @@ class Issue39StickyConversationTests(unittest.TestCase):
         mat = C._cn_device_material(acc)
         self.assertEqual(mat["publicKeyPEM"].strip(), pub.strip())
 
-    def test_agent_v3_4011_rotates_conversation_and_retries(self):
-        calls = []
-
-        def fake_once(account, payload, model_key, timeout=180,
-                      session_scope="", explicit_session=None):
-            calls.append(session_scope)
-            if len(calls) == 1:
-                raise P.ProviderRateLimit()
-            return {"content": "OK", "finish_reason": "stop", "usage": {},
-                    "tool_calls": []}
-
-        payload = {"messages": [{"role": "user", "content": "rotate-me-once"}]}
-        with mock.patch.object(P, "_trae_agent_v3_chat_once", side_effect=fake_once), \
-                mock.patch.object(P, "log"):
-            res = P._trae_agent_v3_chat({"uid": "1000000000000001", "realm": "cn", "token": "t"},
-                                        payload, "deepseek-v4.1-flash-1214",
-                                        session_scope="scope-x")
-        self.assertEqual(res["content"], "OK")
-        self.assertEqual(calls, ["scope-x", "scope-x"])
-        key = P._agent_v3_conv_key("scope-x", None, payload)
-        self.assertTrue(P._AGENT_V3_CONV_SALTS.get(key))
-
-    def test_agent_v3_4011_twice_propagates(self):
-        payload = {"messages": [{"role": "user", "content": "rotate-me-twice"}]}
-        with mock.patch.object(P, "_trae_agent_v3_chat_once",
-                               side_effect=P.ProviderRateLimit()), \
-                mock.patch.object(P, "log"):
-            with self.assertRaises(P.ProviderRateLimit):
-                P._trae_agent_v3_chat({"uid": "1000000000000001", "realm": "cn", "token": "t"},
-                                      payload, "deepseek-v4.1-flash-1214",
-                                      session_scope="scope-y")
+    def test_agent_v3_outer_wrapper_does_not_replay_refusals(self):
+        payload = {"messages": [{"role": "user", "content": "no-replay"}]}
+        for message in ("rate limit", "access_rejected [U002]", "", "conversation_busy"):
+            with self.subTest(message=message), mock.patch.object(
+                    P, "_trae_agent_v3_chat_once", side_effect=P.ProviderRateLimit(message)) as once:
+                with self.assertRaises(P.ProviderRateLimit):
+                    P._trae_agent_v3_chat({"uid": "1000000000000001", "realm": "cn", "token": "t"},
+                                          payload, "deepseek-v4.1-flash-1214", session_scope="scope-x")
+                once.assert_called_once()
 
     def test_build_body_uses_rotated_scope(self):
         captured = {}

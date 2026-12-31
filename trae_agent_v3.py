@@ -28,6 +28,7 @@ import datetime
 import hashlib
 import hmac
 import json
+import trae_errors
 import os
 import re
 import threading
@@ -70,7 +71,8 @@ class AgentV3ImageError(AgentV3Error):
 class AgentV3RemoteError(RuntimeError):
     """Upstream agent-v3 business error delivered as an SSE event:error."""
 
-    def __init__(self, code, message=""):
+    def __init__(self, code, message="", retry_after=0):
+        self.retry_after = retry_after
         self.code = code
         self.message = str(message or "")
         super().__init__("agent-v3 error %s: %s" % (code, self.message or "(no message)"))
@@ -1081,6 +1083,12 @@ class ToolTurn:
         self.finished = False
         self.saw_visible = False
         self._interrupt_sent = False
+        self._interrupt_lock = threading.Lock()
+        self._retry_response = None
+        self.cancelled = None
+        self.end_reason = None
+        self.on_abandon = None
+        self.on_valid_output = None
 
     def prepare(self, messages, uid, scope, conversation, model, servers):
         scope_key = _digest([uid, str(scope or ""), conversation, model, servers])
@@ -1172,6 +1180,7 @@ class ToolTurn:
                 raw = body_factory()
                 fresh = open_task(account, raw, timeout=timeout)
                 fresh.agent_v3_turn = self
+                self._retry_response = fresh
                 return fresh
             self._retry_4011_open = _open_retry_4011
         else:
@@ -1186,16 +1195,21 @@ class ToolTurn:
             self.retry = retry
         return response
 
-    def interrupt_if_unfinished(self):
-        """Free the upstream task if this response is abandoned before completion."""
-        if (self.finished or self._interrupt_sent or not self.task_id
-                or self.account is None):
-            return False
-        self._interrupt_sent = True
+    def interrupt_if_unfinished(self, reason="incomplete"):
+        """Reader cleanup and a concurrent client close must cancel at most once."""
+        with self._interrupt_lock:
+            if self.finished or self._interrupt_sent or not self.task_id or self.account is None:
+                return False
+            self._interrupt_sent = True
+            self.end_reason = reason
+            task_id = self.task_id
         try:
-            return bool(interrupt_task(self.account, self.task_id))
-        except Exception:                              # noqa: BLE001
-            return False
+            self.cancelled = bool(interrupt_task(self.account, task_id))
+        except Exception:
+            self.cancelled = False
+        if self.on_abandon:
+            self.on_abandon(self.cancelled, reason)
+        return self.cancelled
 
 
 def _render_variables(uid, device_id, model_key, prompt, system_prompt, now=None):
@@ -1375,7 +1389,7 @@ def build_task_body(account, payload, model_key, *, effort=None, uploader=None,
         },
         "history_id_list": list(turn.ids) if turn else [],
         "missing_history": None,
-        "available_tool_list": [],
+        "available_tool_list": ["client_" + name for name in selected],
         "mcp_tool_list": tool_servers,
         "mcp_tool_name": tool_names,
         "render_context": {
@@ -1519,7 +1533,7 @@ def _turn_events(resp, turn):
 
     Both retries happen strictly before any model delta reaches the caller:
     - 4000105 (history invalid): falls back to the full transcript.
-    - 4011 before any client-visible delta: calls /api/agent/v3/interrupt for
+    - Explicit busy-conversation 4011 before any client-visible delta: calls /api/agent/v3/interrupt for
       this task's task_id (so the old task does not keep occupying the account),
       then asks turn._retry_4011_open() (a fresh conversation_id) once.
       A second 4011 (or any 4011 after output started) is yielded to the caller
@@ -1545,15 +1559,14 @@ def _turn_events(resp, turn):
                 if isinstance(tid, str) and tid.strip():
                     turn.task_id = tid.strip()
             if (turn and code == "4011" and not turn.saw_visible
+                    and isinstance(data, dict)
+                    and trae_errors.reason_4011(data.get("message")) == "conversation_busy"
+                    and not trae_errors.retry_seconds(data, default=0)
                     and not turn._4011_retried and callable(turn._retry_4011_open)):
                 turn._4011_retried = True
-                old_tid, turn.task_id = turn.task_id, None
+                turn.interrupt_if_unfinished("busy")
+                turn.task_id = None
                 turn._interrupt_sent = False
-                if old_tid:
-                    try:
-                        interrupt_task(turn.account, old_tid)
-                    except Exception:                      # noqa: BLE001
-                        pass
                 turn.ids.clear()
                 turn.prefix = None
                 turn.next_role = "user"
@@ -1763,12 +1776,24 @@ def iter_deltas(resp, allowed_names=None):
     task_id so the account is not left occupied by an abandoned task.
     """
     turn = getattr(resp, "agent_v3_turn", None)
+    reason = "incomplete"
     try:
         yield from _iter_deltas_core(resp, allowed_names=allowed_names)
+        if turn and turn.finished:
+            turn.end_reason = "completed"
+    except AgentV3RemoteError:
+        reason = "refused"
+        raise
+    except GeneratorExit:
+        reason = "disconnect"
+        raise
     finally:
         if turn is not None:
             try:
-                turn.interrupt_if_unfinished()
+                turn.interrupt_if_unfinished(reason)
+                if turn._retry_response is not None:
+                    turn._retry_response.close()
+                    turn._retry_response = None
             except Exception:                          # noqa: BLE001
                 pass
 
@@ -1800,7 +1825,7 @@ def _iter_deltas_core(resp, allowed_names=None):
                 if isinstance(data.get("error"), dict):
                     code = code or data["error"].get("code")
                     message = message or data["error"].get("message") or ""
-                raise AgentV3RemoteError(code, message)
+                raise AgentV3RemoteError(code, message, trae_errors.retry_seconds(data, default=0))
         if not isinstance(data, dict):
             if event == "error":
                 raise AgentV3RemoteError(None, str(data))
@@ -1811,7 +1836,7 @@ def _iter_deltas_core(resp, allowed_names=None):
             if isinstance(data.get("error"), dict):
                 code = data.get("code", data["error"].get("code"))
                 message = data.get("message") or data["error"].get("message") or ""
-            raise AgentV3RemoteError(code, message)
+            raise AgentV3RemoteError(code, message, trae_errors.retry_seconds(data, default=0))
         if event == "thought":
             reasoning = data.get("reasoning_content")
             thought = data.get("thought")

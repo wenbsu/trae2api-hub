@@ -165,7 +165,7 @@ class Issue42AgentV3Tests(unittest.TestCase):
     def test_4011_before_output_interrupts_old_task_and_retries_once(self):
         turn = self.make_turn()
         first = FakeStream([("task_created", {"task_id": "old-task"}),
-                            ("error", {"code": 4011, "message": "rate limit"})])
+                            ("error", {"code": 4011, "message": "conversation_busy"})])
         second = FakeStream([("task_created", {"task_id": "new-task"}),
                              ("thought", {"thought": "hello after rotate"}),
                              ("token_usage", {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}),
@@ -194,7 +194,7 @@ class Issue42AgentV3Tests(unittest.TestCase):
         turn = self.make_turn()
         stream = FakeStream([("task_created", {"task_id": "task-live"}),
                              ("thought", {"thought": "partial answer"}),
-                             ("error", {"code": 4011, "message": "rate limit"})])
+                             ("error", {"code": 4011, "message": "conversation_busy"})])
         stream.agent_v3_turn = turn
         turn._retry_4011_open = mock.Mock(side_effect=AssertionError("must not reopen"))
         interrupts = []
@@ -255,7 +255,7 @@ class Issue42AgentV3Tests(unittest.TestCase):
 class Issue41FallbackWrapperTests(unittest.TestCase):
     def test_open_upstream_wrapper_switches_legacy_4011_to_agent_v3(self):
         turn = Issue42AgentV3Tests().make_turn()
-        legacy = io.BytesIO(b'data: {"code":4011,"message":"rate limit"}\n\n')
+        legacy = io.BytesIO(b'data: {"code":4011,"message":"legacy refusal"}\n\n')
         fresh = FakeStream([("task_created", {"task_id": "task-fb"}),
                             ("thought", {"thought": "fallback ok"}),
                             ("turn_completion", {"task_completion": True})])

@@ -417,15 +417,53 @@ class SoloHTTP(_TransportFixture, unittest.TestCase):
                     self.assertEqual(status_code, 429, body)
                     error = json.loads(body)["error"]
                     self.assertEqual((error["code"], error["type"]), (4011, "rate_limited"))
-                    # legacy SOLO request + agent-v3 open + one rotated conversation retry
-                    self.assertEqual(len(self.requests), 3)
+                    # No third request without evidence of a busy conversation.
+                    self.assertEqual(len(self.requests), 2)
                     self.assertEqual(self.requests[0].full_url, ENDPOINT)
                     self.assertIn(P.trae_agent_v3.TASK_PATH, self.requests[1].full_url)
-                    self.assertIn(P.trae_agent_v3.TASK_PATH, self.requests[2].full_url)
                     # both channels refused -> not pinned, next request tries legacy again
-                    self.assertFalse(P._solo_v3_fallback_active(ACCOUNT))
+                    self.assertFalse(P._solo_v3_fallback_active(ACCOUNT, "glm-5.3"))
         finally:
             P._clear_solo_v3_fallback(ACCOUNT)
+
+    def test_joint_pause_stops_all_chat_protocols_before_selection(self):
+        gate = P.ModelBreaker()
+        gate.threshold = 1
+        gate.refuse(("cn", "glm-5.3"), ACCOUNT.uid, "rate_limited")
+        with mock.patch.object(P, "_breaker", gate):
+            for path in ("/v1/chat/completions", "/v1/agent/chat", "/v1/responses", "/v1/messages"):
+                for stream in (True, False):
+                    with self.subTest(path=path, stream=stream):
+                        status, body = self.post(path, "GLM-5.3", stream=stream, input="hi", max_tokens=32)
+                        self.assertEqual(status, 429, body)
+                        self.assertGreater(json.loads(body)["error"]["retry_after"], 0)
+        self.pool.pick.assert_not_called()
+        self.pool.pick_for_session.assert_not_called()
+        self.raw.assert_not_called()
+        self.assertFalse(self.requests)
+
+    def test_stream_fallback_requires_valid_completion_and_is_model_specific(self):
+        ok = (b'event: thought\ndata:{"thought":"fallback ok"}\n\n'
+              b'event: turn_completion\ndata:{"task_completion":true}\n\n')
+        refusal = b'event: error\ndata:{"code":4011,"message":"rate limit"}\n\n'
+        self.addCleanup(P._clear_solo_v3_fallback, ACCOUNT)
+        for path in ("/v1/chat/completions", "/v1/responses"):
+            for accepted in (False, True):
+                with self.subTest(path=path, accepted=accepted):
+                    P._clear_solo_v3_fallback(ACCOUNT)
+                    self.frames = solo_frames({"code":4011, "message":"legacy refusal"})
+                    fresh = io.BytesIO(ok if accepted else refusal)
+                    with mock.patch.object(P.trae_agent_v3, "_urlopen", return_value=fresh) as v3:
+                        self.pool.accounts[0].clear_error()
+                        status, body = self.post(path, "GLM-5.3", stream=True, input="hi", max_tokens=32)
+                    self.assertEqual(v3.call_count, 1, body)
+                    if accepted:
+                        self.assertEqual(status, 200, body)
+                        self.assertIn("fallback ok", body)
+                    else:
+                        self.assertIn("4011", body)
+                    self.assertEqual(P._solo_v3_fallback_active(ACCOUNT, "glm-5.3"), accepted)
+                    self.assertFalse(P._solo_v3_fallback_active(ACCOUNT, "glm-5.2"))
 
     def test_legacy_solo_4011_success_on_agent_v3_pins_account(self):
         """When agent-v3 answers the model, the account is pinned for the TTL."""
@@ -445,7 +483,7 @@ class SoloHTTP(_TransportFixture, unittest.TestCase):
             self.assertEqual(status_code, 200, body)
             self.assertEqual(json.loads(body)["choices"][0]["message"]["content"], "fallback ok")
             self.assertEqual(len(self.requests), 2)
-            self.assertTrue(P._solo_v3_fallback_active(ACCOUNT))
+            self.assertTrue(P._solo_v3_fallback_active(ACCOUNT, "glm-5.3"))
             # pinned: the next turn skips legacy llm_utils_chat entirely
             queue.append(io.BytesIO(ok))
             with _mock.patch.object(P.trae_agent_v3, "_urlopen", side_effect=fake):

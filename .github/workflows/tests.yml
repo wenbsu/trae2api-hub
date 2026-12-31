@@ -43,7 +43,7 @@ jobs:
           python -m unittest test_cache_accounting
           python -m unittest test_issue_fixes
           python -m unittest test_issue_v115
-          python -m unittest test_issue_risk
+          python -m unittest test_issue_risk test_gateway_health test_trae_breaker test_gateway_admission
           python -m unittest test_qoder_adapter test_qoder_http
           python -m unittest test_live_catalog
       - uses: actions/setup-node@v4

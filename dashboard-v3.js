@@ -427,7 +427,7 @@
 
   function probeStatusLabel(status){
     return ({ok:'可用', risk_control:'风控', unavailable:'不可用', auth:'鉴权失败',
-             rate_limited:'限流', queued:'排队', forbidden:'上游拒绝', model_denied:'无模型权限',
+             gateway_rejected:'网关拒绝', unknown_4011:'原因未明', conversation_busy:'会话占用', rate_limited:'限流', queued:'排队', forbidden:'上游拒绝', model_denied:'无模型权限',
              context_scope:'上下文错误', quota:'额度耗尽', invalid_request:'参数错误',
              content_policy:'内容策略', no_account:'无账号', error:'失败'})[status] || status || '未知';
   }
@@ -436,11 +436,13 @@
     if(!el) return;
     const d=(state.discovery&&state.discovery.realms&&state.discovery.realms[realm()])||{};
     const p=(state.discovery&&state.discovery.probe&&state.discovery.probe.realms&&state.discovery.probe.realms[realm()])||{};
+    const pauses=(state.discovery?.probe?.breakers||[]).filter(b=>b.realm===realm());
     const when=d.at?new Date(d.at*1000).toLocaleString():'尚未发现';
     const age=d.age_seconds==null?'':(' · '+Math.max(0,Math.round(d.age_seconds/60))+' 分钟前');
     el.innerHTML='快照：<b>'+(d.count||0)+'</b> 个 · 面板目录 <b>'+((window.MODELS_DATA||[]).length)+'</b> 个 · 刷新来源 '+esc(d.source||'—')
       + ' · '+when+age
       + ' · 探测 <b style="color:var(--accent2)">'+(p.ok||0)+'</b> / '+(p.total||0)
+      + pauses.map(b=>' · <span style="color:var(--warn)">'+esc(b.model||'区域全部模型')+' · 4011/429 '+esc(probeStatusLabel(b.reason))+' · '+Number(b.accounts)+' 个账号 · '+(b.wait?'暂停 '+Number(b.wait)+' 秒':b.probing?'恢复验证中':'等待恢复请求')+'</span>').join('')
       + (d.added&&d.added.length?(' · 新增 '+d.added.slice(0,3).map(esc).join('、')+(d.added.length>3?(' 等 '+d.added.length+' 个'):'')):'')
       + (state.probe&&state.probe.job&&state.probe.job.state==='running'?' · <span style="color:var(--warn)">探测中…</span>':'');
   }

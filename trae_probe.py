@@ -85,6 +85,8 @@ def _bucket(data, realm):
 
 
 def _status_from_error(exc):
+    if getattr(exc, "provider_code", None) == 4011 and getattr(exc, "reason", None):
+        return exc.reason
     code = getattr(exc, "provider_code", None) or getattr(exc, "code", None)
     status = getattr(exc, "status", None) or code
     detail = getattr(exc, "detail", "") or str(exc)
@@ -134,6 +136,9 @@ def matrix(accounts):
     return rows
 
 
+gateway_chat = None
+
+
 def probe_one(account, model, realm, timeout=60, chat=None):
     """探测单个模型；永远返回 dict，不抛异常。"""
     import trae_client as client
@@ -148,7 +153,7 @@ def probe_one(account, model, realm, timeout=60, chat=None):
     except Exception:
         pass
     try:
-        out = (chat or client.chat_once)(
+        out = (chat or gateway_chat or client.chat_once)(
             account, realm=realm, model=model,
             messages=[{"role": "user", "content": "只回复 OK"}],
             stream=True, max_tokens=8, temperature=0, timeout=timeout)
