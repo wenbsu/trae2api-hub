@@ -9646,6 +9646,11 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None, 
             account.note_success(model=model)
             return trae_hold_slot(account, resp), account, body_bytes
 
+        # 4008 was already recorded and unbound above. Do not also throttle
+        # this model or reuse the previous account's error classification.
+        if isinstance(terminal, ProviderQuota):
+            continue
+
         last_code, last_detail = code, detail
         if code == 429:
             if "exceeded the quota" in detail.lower():
